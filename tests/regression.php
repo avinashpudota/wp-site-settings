@@ -159,6 +159,7 @@ function get_posts( $args ) {
 		$GLOBALS['revisions_to_delete'] = array();
 		return $batch;
 	}
+	$GLOBALS['last_get_posts_args'] = $args;
 	return array( 42 );
 }
 function wp_delete_post_revision( $id ) {
@@ -227,6 +228,12 @@ function add_query_arg( $key, $value = '', $url = '' ) {
 function wp_safe_remote_get( $url, $args ) { ++$GLOBALS['http_calls']; $GLOBALS['last_http'] = array( $url, $args ); return array(); }
 function wp_remote_retrieve_response_code( $response ) { return 200; }
 function wp_remote_retrieve_body( $response ) { return '<html>' . str_repeat( 'content ', 30 ) . '</html>'; }
+function sanitize_file_name( $filename ) { return preg_replace( '/[^A-Za-z0-9._-]/', '-', (string) $filename ); }
+function wp_mkdir_p( $dir ) { return is_dir( $dir ) || mkdir( $dir, 0755, true ); }
+function wp_normalize_path( $path ) { return str_replace( '\\', '/', $path ); }
+function get_post_types( $args = array(), $output = 'names' ) { return array( 'post' => 'post', 'page' => 'page', 'e-landing-page' => 'e-landing-page', 'attachment' => 'attachment', 'elementor_library' => 'elementor_library' ); }
+function nocache_headers() { ++$GLOBALS['nocache_calls']; }
+function wp_json_encode( $data ) { return json_encode( $data ); }
 
 require dirname( __DIR__ ) . '/site-settings-by-avinash.php';
 
@@ -396,20 +403,24 @@ $context = array();
 
 // --- Plugin updater metadata ---
 check( empty( $hooks['auto_update_plugin'] ), 'Automatic updates respect WordPress setting' );
-$update_state = (object) array( 'checked' => array( 'site-settings-by-avinash.php' => '2.0.0' ) );
+$update_state = (object) array( 'checked' => array( 'site-settings-by-avinash.php' => '2.2.0' ) );
 $update_state = $plugin->check_for_plugin_update( $update_state );
 check( isset( $update_state->no_update['site-settings-by-avinash.php'] ), 'Auto-update toggle available without a newer release' );
-$release_data = array( 'version' => '2.1.0', 'package' => 'https://example.org/release.zip', 'details_url' => 'https://example.org', 'tested' => '', 'published_at' => '', 'name' => 'Test release' );
+$release_data = array( 'version' => '2.3.0', 'package' => 'https://example.org/release.zip', 'details_url' => 'https://example.org', 'tested' => '', 'published_at' => '', 'name' => 'Test release' );
 $update_state = $plugin->check_for_plugin_update( $update_state );
-check( '2.1.0' === $update_state->response['site-settings-by-avinash.php']->new_version, 'Newer release offered' );
+check( '2.3.0' === $update_state->response['site-settings-by-avinash.php']->new_version, 'Newer release offered' );
 check( ! isset( $update_state->no_update['site-settings-by-avinash.php'] ), 'New release clears no-update entry' );
 
 // --- Static site cache privacy & guards ---
 class MemoryCache extends Avinash_Static_Site_Cache {
 	public $clears = 0;
+	public $deletes = 0;
+	public $prunes = 0;
 	public $writes = 0;
+	public $deleted_urls = array();
 	public function clear(): void { ++$this->clears; }
-	public function delete_url( string $url ): void {}
+	public function delete_url( string $url ): void { ++$this->deletes; $this->deleted_urls[] = $url; }
+	public function prune_except( array $keep_files ): int { ++$this->prunes; return 0; }
 	public function write( string $url, string $html ) { ++$this->writes; return 'cached'; }
 	public function path_for_url( string $url ): string { return __DIR__ . '/nonexistent-cache.html'; }
 }
@@ -431,9 +442,39 @@ $queried_post->post_status = 'private';
 check( ! invoke( $module, 'is_cacheable_request', true ), 'Build request cannot cache private post' );
 $module->handle_post_save( 1, $queried_post, true );
 check( 1 === $cache->clears, 'Private transition clears stale public cache' );
+
+// Smart invalidation checks:
+$draft_post = (object) array( 'ID' => 77, 'post_status' => 'draft', 'post_type' => 'page', 'post_password' => '' );
+$module->track_status_transition( 'draft', 'draft', $draft_post );
+$module->handle_post_save( 77, $draft_post, true );
+check( 1 === $cache->clears, 'Draft-to-draft edit does not wipe public cache' );
+
+$auto_draft = (object) array( 'ID' => 78, 'post_status' => 'auto-draft', 'post_type' => 'post', 'post_password' => '' );
+$module->handle_post_save( 78, $auto_draft, false );
+check( 1 === $cache->clears, 'Auto-draft save ignored' );
+
+$menu_item = (object) array( 'ID' => 79, 'post_status' => 'publish', 'post_type' => 'nav_menu_item', 'post_password' => '' );
+$module->handle_post_save( 79, $menu_item, true );
+check( 1 === $cache->clears, 'Internal nav_menu_item save ignored' );
+
+$edited_page = (object) array( 'ID' => 80, 'post_status' => 'publish', 'post_type' => 'page', 'post_password' => '', 'post_name' => 'about', 'post_parent' => 0 );
+$module->track_status_transition( 'publish', 'publish', $edited_page );
+$module->handle_post_save( 80, $edited_page, true );
+check( 1 === $cache->clears && in_array( 'https://example.org/page/', $cache->deleted_urls, true ), 'In-place published page edit only deletes that URL instead of wiping cache' );
+
+$renamed_page = (object) array( 'ID' => 81, 'post_status' => 'publish', 'post_type' => 'page', 'post_password' => '', 'post_name' => 'about-us', 'post_parent' => 0 );
+$module->track_status_transition( 'publish', 'publish', $renamed_page );
+$module->track_post_update( 81, $renamed_page, $edited_page );
+$module->handle_post_save( 81, $renamed_page, true );
+check( 2 === $cache->clears, 'Slug change on published page clears stale old URLs' );
+
+$elementor_tpl = (object) array( 'ID' => 82, 'post_status' => 'publish', 'post_type' => 'elementor_library', 'post_password' => '' );
+$module->handle_post_save( 82, $elementor_tpl, true );
+check( 3 === $cache->clears, 'Global Elementor template save clears full cache' );
+
 $queried_post->post_status = 'publish';
 $module->handle_post_deleted( 1 );
-check( 2 === $cache->clears && isset( $hooks['before_delete_post'] ), 'Deletion invalidates before permalink disappears' );
+check( 4 === $cache->clears && isset( $hooks['before_delete_post'] ), 'Deletion invalidates before permalink disappears' );
 foreach ( array( 'admin', 'ajax', 'json', 'logged_in', 'preview', 'cart', 'checkout', 'account' ) as $flag ) {
 	$context[$flag] = true;
 	check( ! invoke( $module, 'is_cacheable_request', false ), 'Private context excluded: ' . $flag );
@@ -441,7 +482,12 @@ foreach ( array( 'admin', 'ajax', 'json', 'logged_in', 'preview', 'cart', 'check
 }
 $_GET = array( 'avinash_static_build' => 'invalid' );
 check( ! invoke( $module, 'is_cacheable_request', false ), 'Invalid build token cannot bypass query exclusion' );
+$_GET = array( 'utm_source' => 'google', 'fbclid' => 'abc123' );
+check( invoke( $module, 'is_cacheable_request', false ), 'Tracking query params allowed in PHP cache check' );
+$_GET = array( 'utm_source' => 'google', 'elementor-preview' => '12' );
+check( ! invoke( $module, 'is_cacheable_request', false ), 'Mixed tracking + dynamic query param blocked' );
 $_GET = array();
+
 $html = '<html>' . str_repeat( 'public ', 30 ) . '</html>';
 http_response_code( 302 );
 $module->capture_html( $html );
@@ -449,27 +495,77 @@ check( 0 === $cache->writes, 'Redirect response not cached' );
 http_response_code( 200 );
 $module->capture_html( $html );
 check( 1 === $cache->writes, 'Public HTML cached' );
+
+// Safe Elementor bridge injection (case-insensitive, no regex backreference issues).
+$form_html = '<html><body><form class="elementor-form">Price $100</form></BODY></html>';
+$bridged = $module->prepare_html_for_static_cache( $form_html );
+check( false !== strpos( $bridged, 'id="avinash-static-elementor-form-bridge"' ) && false !== strpos( $bridged, 'Price $100' ) && strpos( $bridged, 'avinash-static-elementor-form-bridge' ) < strripos( $bridged, '</body>' ), 'Elementor form bridge injected safely before closing body tag' );
+
+// Stampede lock prevents concurrent double-capture and releases cleanly.
+check( invoke( $module, 'acquire_generation_lock', 'https://example.org/lock-test/' ), 'First worker acquires lock' );
+invoke( $module, 'release_generation_lock' );
+check( invoke( $module, 'acquire_generation_lock', 'https://example.org/lock-test/' ), 'Lock reusable after release' );
+invoke( $module, 'release_generation_lock' );
+
+// Zero-downtime rebuild & stale file deletion checks:
 $generator = new Avinash_Static_Site_Generator( $cache );
-check( in_array( 'https://example.org/page/', $generator->get_urls(), true ), 'Keep canonical permalink trailing slash' );
-check( in_array( 'https://example.org/', $generator->get_urls(), true ), 'Keep canonical homepage trailing slash' );
+$gen_urls = $generator->get_urls();
+check( in_array( 'https://example.org/page/', $gen_urls, true ) && in_array( 'https://example.org/', $gen_urls, true ), 'Keep canonical permalink trailing slashes' );
+$discovered_types = $GLOBALS['last_get_posts_args']['post_type'] ?? array();
+check( in_array( 'e-landing-page', $discovered_types, true ) && ! in_array( 'attachment', $discovered_types, true ) && ! in_array( 'elementor_library', $discovered_types, true ), 'Prebuild includes Elementor landing pages and excludes attachments/templates' );
 check( is_wp_error( $generator->generate_url( 'https://evil.example/page/' ) ) && 0 === $http_calls, 'External build URL blocked before HTTP' );
 check( is_wp_error( $generator->generate_url( 'https://example.org/page/' ) ), 'Generator must not cache a response rejected by capture' );
 check( 0 === $last_http[1]['redirection'], 'Build token never follows redirect' );
 check( 1 === $cache->writes, 'Generator never bypasses capture validation' );
-$strict_rules = ( new Avinash_Static_Site_Rewrites() )->rules( array( 'cookie_mode' => 'strict' ) );
-check( 2 === count( array_keys( $strict_rules, 'RewriteCond %{HTTP_COOKIE} ^$', true ) ), 'Strict mode bypasses all cookies on both routes' );
+$clears_before_regen = $cache->clears;
+$generator->regenerate_all();
+check( $clears_before_regen === $cache->clears && 1 === $cache->prunes, 'regenerate_all rebuilds in place and prunes at end without clearing upfront' );
+
+// Disk cache verification: zero wp_options writes + prune_except + list_files + stale rejection.
+$options_before_disk = $options;
+$disk_cache = new Avinash_Static_Site_Cache();
+$disk_cache->clear();
+$file_home = $disk_cache->write( 'https://example.org/', '<html>home</html>' );
+$file_keep = $disk_cache->write( 'https://example.org/about/', '<html>about</html>' );
+$file_drop = $disk_cache->write( 'https://example.org/old/', '<html>old</html>' );
+check( ! is_wp_error( $file_home ) && ! is_wp_error( $file_keep ) && ! is_wp_error( $file_drop ), 'Disk cache writes HTML files' );
+check( ! isset( $options[ Avinash_Static_Site_Module::CACHE_INDEX_OPTION ] ) && $options_before_disk === $options, 'Disk cache performs zero wp_options writes' );
+check( 3 === count( $disk_cache->list_files() ), 'list_files discovers all cached HTML files from disk' );
+$pruned = $disk_cache->prune_except( array( $file_home, $file_keep ) );
+check( 1 === $pruned && is_file( $file_home ) && is_file( $file_keep ) && ! is_file( $file_drop ), 'prune_except removes only stale files' );
+$disk_gen = new Avinash_Static_Site_Generator( $disk_cache );
+check( is_wp_error( $disk_gen->generate_url( 'https://example.org/about/' ) ) && ! is_file( $file_keep ), 'Stale cached file deleted when loopback capture does not rewrite it' );
+$disk_cache->clear();
+check( 0 === count( $disk_cache->list_files() ), 'clear removes all cached HTML files' );
+
+// Single-pass [S=2] rewrite rules & exact regex parity for cookies + queries + headers:
+$rewriter = new Avinash_Static_Site_Rewrites();
+$strict_rules = $rewriter->rules( array( 'cookie_mode' => 'strict' ) );
+check( in_array( 'RewriteCond %{HTTP_COOKIE} !^$', $strict_rules, true ) && 1 === count( array_keys( $strict_rules, 'RewriteRule ^ - [S=2]', true ) ), 'Strict mode uses single-pass [S=2] cookie guard' );
 
 $safe_settings = array( 'cookie_mode' => 'allow_safe', 'ignored_cookies' => Avinash_Static_Site_Module::sanitize_ignored_cookies( "mychat_*\nsupport_banner\nwordpress_logged_in_*\nwp_*\nPHPSESSID\n*\na*" ) );
 check( array( 'mychat_*', 'support_banner' ) === $safe_settings['ignored_cookies'], 'Sanitizer keeps valid custom cookies and rejects sensitive/broad entries' );
 
-$allow_rules = ( new Avinash_Static_Site_Rewrites() )->rules( $safe_settings );
-$deny_lines = array_values( array_filter( $allow_rules, static function ( $line ) { return 0 === strpos( $line, 'RewriteCond %{HTTP_COOKIE} !' ); } ) );
-$allow_lines = array_values( array_filter( $allow_rules, static function ( $line ) { return 0 === strpos( $line, 'RewriteCond %{HTTP_COOKIE} ^' ); } ) );
-check( 2 === count( $deny_lines ) && 2 === count( $allow_lines ), 'Both static rewrite routes include sensitive-deny and allowlist guards' );
+$allow_rules = $rewriter->rules( $safe_settings );
+check( 1 === count( array_keys( $allow_rules, 'RewriteRule ^ - [S=2]', true ) ), 'Allow-safe mode uses single-pass [S=2] guard' );
+check( in_array( 'RewriteCond %{REQUEST_FILENAME} -f [OR]', $allow_rules, true ), 'Real static files bypass rewrite checks' );
+check( in_array( 'RewriteCond %{HTTP_HOST} !^example\.org$ [NC,OR]', $allow_rules, true ), 'Host check isolates multi-domain docroots' );
+check( in_array( 'Header set Cache-Control "public, max-age=0, must-revalidate" env=PSSC_HIT', $allow_rules, true ), 'Cache-Control revalidation header emitted' );
+check( in_array( 'Header merge Vary "Accept-Encoding" env=PSSC_HIT', $allow_rules, true ), 'Vary Accept-Encoding header emitted' );
+check( in_array( 'Header set X-Robots-Tag "noindex, nofollow" env=PSSC_DIRECT', $allow_rules, true ), 'Direct cache-dir requests marked noindex' );
 
-$deny_pattern = '/' . substr( $deny_lines[0], strlen( 'RewriteCond %{HTTP_COOKIE} !' ), -strlen( ' [NC]' ) ) . '/i';
-$allow_pattern = '/' . substr( $allow_lines[0], strlen( 'RewriteCond %{HTTP_COOKIE} ' ) ) . '/';
-check( false === strpos( substr( $allow_lines[0], strlen( 'RewriteCond %{HTTP_COOKIE} ' ) ), ' ' ), 'No literal spaces in allowlist RewriteCond regex' );
+$deny_lines = array_values( array_filter( $allow_rules, static function ( $line ) { return 0 === strpos( $line, 'RewriteCond %{HTTP_COOKIE} ' ) && 0 !== strpos( $line, 'RewriteCond %{HTTP_COOKIE} !' ); } ) );
+$allow_lines = array_values( array_filter( $allow_rules, static function ( $line ) { return 0 === strpos( $line, 'RewriteCond %{HTTP_COOKIE} !' ); } ) );
+$query_lines = array_values( array_filter( $allow_rules, static function ( $line ) { return 0 === strpos( $line, 'RewriteCond %{QUERY_STRING} !' ); } ) );
+check( 1 === count( $deny_lines ) && 1 === count( $allow_lines ) && 1 === count( $query_lines ), 'Single sensitive-deny, cookie-allow, and query-allow RewriteCond emitted' );
+
+$deny_raw     = substr( $deny_lines[0], strlen( 'RewriteCond %{HTTP_COOKIE} ' ), -strlen( ' [NC,OR]' ) );
+$allow_raw    = substr( $allow_lines[0], strlen( 'RewriteCond %{HTTP_COOKIE} !' ) );
+$query_raw    = substr( $query_lines[0], strlen( 'RewriteCond %{QUERY_STRING} !' ), -strlen( ' [NC,OR]' ) );
+$deny_pattern = '/' . $deny_raw . '/i';
+$allow_pattern = '/' . $allow_raw . '/';
+$query_pattern = '/' . $query_raw . '/i';
+check( false === strpos( $allow_raw, ' ' ) && false === strpos( $query_raw, ' ' ), 'No literal spaces in RewriteCond regexes' );
 
 $cookie_allow_cases = array(
 	'' => array(),
@@ -502,6 +598,38 @@ foreach ( $cookie_block_cases as $header => $cookie_arr ) {
 	$ht_blocked  = 1 === preg_match( $deny_pattern, $header ) || 1 !== preg_match( $allow_pattern, $header );
 	check( $php_blocked && $ht_blocked, 'Sensitive/unknown cookie blocked in PHP and .htaccess: ' . $header );
 }
+
+$query_allow_cases = array(
+	'' => array(),
+	'utm_source=google' => array( 'utm_source' => 'google' ),
+	'utm_source=meta&utm_campaign=launch&fbclid=IwAR123' => array( 'utm_source' => 'meta', 'utm_campaign' => 'launch', 'fbclid' => 'IwAR123' ),
+	'gclid=xyz&msclkid=1&REF=partner' => array( 'gclid' => 'xyz', 'msclkid' => '1', 'REF' => 'partner' ),
+);
+foreach ( $query_allow_cases as $qs => $q_arr ) {
+	$php_ok = $module->are_query_params_cacheable( $q_arr );
+	$ht_ok  = 1 === preg_match( $query_pattern, $qs );
+	check( $php_ok && $ht_ok, 'Tracking query allowed in PHP and .htaccess: ' . ( '' === $qs ? '(empty)' : $qs ) );
+}
+
+$query_block_cases = array(
+	's=hello' => array( 's' => 'hello' ),
+	'p=42' => array( 'p' => '42' ),
+	'utm_source=google&elementor-preview=12' => array( 'utm_source' => 'google', 'elementor-preview' => '12' ),
+	'utm_source=google&page=2' => array( 'utm_source' => 'google', 'page' => '2' ),
+	'foo=utm_source' => array( 'foo' => 'utm_source' ),
+);
+foreach ( $query_block_cases as $qs => $q_arr ) {
+	$php_blocked = ! $module->are_query_params_cacheable( $q_arr );
+	$ht_blocked  = 1 !== preg_match( $query_pattern, $qs );
+	check( $php_blocked && $ht_blocked, 'Dynamic query blocked in PHP and .htaccess: ' . $qs );
+}
+
+// Verify Elementor nonce endpoint sets nocache_headers().
+$GLOBALS['nocache_calls'] = 0;
+function wp_create_nonce( $action ) { return 'nonce123'; }
+function wp_send_json_success( $data ) { throw new TestStop( 'json', 200 ); }
+stopped( function () use ( $module ) { $module->send_elementor_nonce(); }, 200 );
+check( 1 === $GLOBALS['nocache_calls'], 'Elementor nonce endpoint calls nocache_headers()' );
 
 check( ! $module->are_cookies_cacheable( array( '_ga' => '1' ), array( 'cookie_mode' => 'strict' ) ), 'Strict mode blocks _ga in PHP' );
 check( ! empty( $hooks['elementor/core/files/clear_cache'] ), 'Elementor CSS regeneration clears static cache' );

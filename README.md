@@ -1,6 +1,17 @@
 # Site Settings
 
-All-in-one lightweight WordPress utility plugin for SMTP configuration, header/footer scripts, custom PHP snippets, static HTML caching, database optimization, and launch readiness monitoring. Version **2.0.0** requires WordPress 6.0+ and PHP 7.4+.
+All-in-one lightweight WordPress utility plugin for SMTP configuration, header/footer scripts, custom PHP snippets, static HTML caching, database optimization, and launch readiness monitoring. Version **2.2.0** requires WordPress 6.0+ and PHP 7.4+.
+
+## What's New in 2.2.0
+
+### LiteSpeed Static Cache Optimizations & Elementor Support
+- **Single-pass `.htaccess` rules (`[S=2]`):** Evaluates method, host (`HTTP_HOST`), real file (`-f`), static asset extension, admin/REST/cache-dir URI, query-string, and cookie guards once instead of twice per request.
+- **Safe cookies & tracking query params:** Allows analytics, chat widget, and consent cookies (`allow_safe` mode, plus custom **Extra Allowed Cookies**) and common marketing query parameters (`utm_*`, `fbclid`, `gclid`, `gclsrc`, `dclid`, `msclkid`, `mc_cid`, `mc_eid`, `yclid`, `_gl`, `ref`) to keep hitting `STATIC-HIT` directly on LiteSpeed without booting WordPress.
+- **Zero DB writes during caching:** Removed `wp_options` cache index writes; cached file listings scan disk directly and `prune_except()` cleans stale files after rebuilds.
+- **Zero-downtime rebuilds & smart invalidation:** `regenerate_all()` overwrites files atomically in place and prunes stale files at the end; in-place edits of existing published pages/posts invalidate only affected URLs, while drafts/auto-drafts/internal types are ignored and global Elementor templates, slug/parent changes, and withdrawals still purge stale cache.
+- **Elementor polish:** Auto-clears cache on `elementor/core/files/clear_cache`, includes public CPTs (e.g. `e-landing-page`) in prebuilds, adds `nocache_headers()` to the fresh-nonce AJAX endpoint, and replaces `preg_replace` with safe `strripos` + `substr_replace` injection.
+- **Headers & runtime polish:** Emits `Cache-Control: public, max-age=0, must-revalidate` and `Vary: Accept-Encoding` on cache hits, marks direct cache-directory requests `X-Robots-Tag: noindex, nofollow`, streams `PHP-HIT` responses via `readfile()`, caches `home_path`, and adds a non-blocking stampede lock on on-demand writes.
+- Updated Move to Live widget copy to **Site Status** / **Everything Looks Good**.
 
 ## What's New in 2.0.0
 
@@ -8,7 +19,7 @@ All-in-one lightweight WordPress utility plugin for SMTP configuration, header/f
 - Replaced the plain `admin_notices` banner with a modern **Move to Live Checklist** widget that is automatically added to the top of the WordPress Admin Dashboard (`wp_dashboard_setup`) for site administrators (`manage_options`).
 - The same readiness card anchors the new **Overview** landing tab inside **Site Settings**, alongside live status cards for every module.
 - Displays:
-  - Launch readiness progress bar and overall score (`X/2 Ready`).
+  - Status progress bar and overall score (`X/2 Ready`).
   - **SMTP Configuration** status (**Active** / **Inactive**) with encryption & port summary when ready (never exposes credentials).
   - **Database Status** (**Optimized** for 0–10 revisions, **Not Optimized** for 11+ or on query errors) with exact **Revisions** count and formatted **Database Size**.
   - Quick status footer for **Static Cache** (Enabled / Disabled) and direct action links.

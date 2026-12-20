@@ -41,7 +41,7 @@ final class Avinash_Live_Checklist {
 		$this->db_metrics     = isset( $config['db_metrics'] ) && is_callable( $config['db_metrics'] ) ? $config['db_metrics'] : null;
 		$this->smtp_meta      = isset( $config['smtp_meta'] ) && is_callable( $config['smtp_meta'] ) ? $config['smtp_meta'] : null;
 		$this->static_enabled = isset( $config['static_enabled'] ) && is_callable( $config['static_enabled'] ) ? $config['static_enabled'] : null;
-		$this->version        = isset( $config['version'] ) ? (string) $config['version'] : '2.0.0';
+		$this->version        = isset( $config['version'] ) ? (string) $config['version'] : '2.2.0';
 		$this->asset_url      = isset( $config['asset_url'] ) ? (string) $config['asset_url'] : '';
 
 		add_action( 'wp_dashboard_setup', array( $this, 'register_dashboard_widget' ) );
