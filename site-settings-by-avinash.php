@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Site Settings
  * Description: All-in-one lightweight WordPress utility for SMTP, header/footer scripts, custom PHP snippets, static HTML caching, database optimization, and launch readiness.
- * Version: 2.0.0
+ * Version: 2.0.1
  * Author: Avinash
  * Update URI: https://github.com/avinashpudota/wp-site-settings
  * Requires at least: 6.0
