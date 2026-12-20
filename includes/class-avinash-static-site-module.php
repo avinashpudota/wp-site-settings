@@ -69,6 +69,8 @@ class Avinash_Static_Site_Module {
 					'generation_mode' => isset( $legacy['generation_mode'] ) && in_array( $legacy['generation_mode'], array( 'on_demand', 'prebuild' ), true )
 						? $legacy['generation_mode']
 						: 'on_demand',
+					'cookie_mode'     => 'allow_safe',
+					'ignored_cookies' => array(),
 				),
 				'',
 				false
@@ -107,6 +109,7 @@ class Avinash_Static_Site_Module {
 		add_action( 'wp_update_nav_menu', array( $this, 'handle_global_change' ) );
 		add_action( 'customize_save_after', array( $this, 'handle_global_change' ) );
 		add_action( 'switch_theme', array( $this, 'handle_global_change' ) );
+		add_action( 'elementor/core/files/clear_cache', array( $this, 'handle_global_change' ) );
 		add_action( 'avinash_static_regenerate_all_event', array( $this->generator, 'regenerate_all' ) );
 		add_action( 'avinash_static_regenerate_post_event', array( $this, 'regenerate_post_event' ) );
 		add_action( 'admin_bar_menu', array( $this, 'add_admin_bar_items' ), 100 );
@@ -117,20 +120,32 @@ class Avinash_Static_Site_Module {
 		$defaults = array(
 			'enabled'         => 0,
 			'generation_mode' => 'on_demand',
+			'cookie_mode'     => 'allow_safe',
+			'ignored_cookies' => array(),
 		);
 
-		return wp_parse_args( get_option( self::SETTINGS_OPTION, array() ), $defaults );
+		$settings                    = wp_parse_args( get_option( self::SETTINGS_OPTION, array() ), $defaults );
+		$settings['cookie_mode']     = 'strict' === $settings['cookie_mode'] ? 'strict' : 'allow_safe';
+		$settings['ignored_cookies'] = self::sanitize_ignored_cookies( $settings['ignored_cookies'] );
+
+		return $settings;
 	}
 
 	public function upgrade_cache_security(): void {
-		if ( ! current_user_can( 'manage_options' ) || '1.2.0' === get_option( self::SECURITY_VERSION_OPTION ) ) {
+		if ( ! current_user_can( 'manage_options' ) ) {
 			return;
 		}
-		// Previously generated files may contain password-protected content.
-		$this->cache->clear();
-		$result = $this->is_enabled() ? $this->rewrites->install() : $this->rewrites->remove();
+		$current_version = (string) get_option( self::SECURITY_VERSION_OPTION, '' );
+		if ( '2.1.0' === $current_version ) {
+			return;
+		}
+		// Pre-1.2.0 generated files may contain password-protected content.
+		if ( '' === $current_version || version_compare( $current_version, '1.2.0', '<' ) ) {
+			$this->cache->clear();
+		}
+		$result = $this->is_enabled() ? $this->rewrites->install( $this->get_settings() ) : $this->rewrites->remove();
 		if ( ! is_wp_error( $result ) ) {
-			update_option( self::SECURITY_VERSION_OPTION, '1.2.0', false );
+			update_option( self::SECURITY_VERSION_OPTION, '2.1.0', false );
 		}
 	}
 
@@ -142,16 +157,141 @@ class Avinash_Static_Site_Module {
 			'generation_mode' => isset( $settings['generation_mode'] ) && in_array( $settings['generation_mode'], array( 'on_demand', 'prebuild' ), true )
 				? $settings['generation_mode']
 				: $current['generation_mode'],
+			'cookie_mode'     => isset( $settings['cookie_mode'] ) && in_array( $settings['cookie_mode'], array( 'allow_safe', 'strict' ), true )
+				? $settings['cookie_mode']
+				: $current['cookie_mode'],
+			'ignored_cookies' => array_key_exists( 'ignored_cookies', $settings )
+				? self::sanitize_ignored_cookies( $settings['ignored_cookies'] )
+				: $current['ignored_cookies'],
 		);
 
 		update_option( self::SETTINGS_OPTION, $updated, false );
 
 		if ( $updated['enabled'] ) {
 			$this->cache->ensure_cache_dir();
-			$this->rewrites->install();
+			$this->rewrites->install( $updated );
 		} else {
 			$this->rewrites->remove();
 		}
+	}
+
+	/**
+	 * Sanitizes user-provided extra cookie names/prefixes, rejecting sensitive or overly broad entries.
+	 *
+	 * @param array|string $raw Array of entries or newline/comma-separated string.
+	 * @return string[]
+	 */
+	public static function sanitize_ignored_cookies( $raw ): array {
+		if ( is_string( $raw ) ) {
+			$items = preg_split( '/[\r\n,]+/', $raw );
+		} elseif ( is_array( $raw ) ) {
+			$items = $raw;
+		} else {
+			return array();
+		}
+
+		$sensitive = array_map( 'strtolower', Avinash_Static_Site_Rewrites::sensitive_cookie_prefixes() );
+		$clean     = array();
+
+		foreach ( (array) $items as $item ) {
+			if ( ! is_scalar( $item ) ) {
+				continue;
+			}
+			$name = trim( (string) $item );
+			if ( '' === $name ) {
+				continue;
+			}
+
+			// Allow only safe HTTP cookie name chars plus trailing wildcard "*" and URL-encoded "%".
+			$is_prefix = '*' === substr( $name, -1 );
+			$base      = $is_prefix ? substr( $name, 0, -1 ) : $name;
+			$base      = preg_replace( '/[^A-Za-z0-9_.%-]/', '', $base );
+
+			if ( '' === $base || ( $is_prefix && strlen( $base ) < 2 ) ) {
+				continue;
+			}
+
+			$base_lower = strtolower( $base );
+			$blocked    = false;
+			foreach ( $sensitive as $prefix ) {
+				if ( 0 === strpos( $base_lower, $prefix ) || ( $is_prefix && 0 === strpos( $prefix, $base_lower ) ) ) {
+					$blocked = true;
+					break;
+				}
+			}
+			if ( $blocked ) {
+				continue;
+			}
+
+			$clean[] = $is_prefix ? $base . '*' : $base;
+		}
+
+		return array_values( array_unique( $clean ) );
+	}
+
+	/**
+	 * Checks whether the request's cookies are safe for anonymous static caching.
+	 * Mirrors the exact logic emitted into Apache/LiteSpeed .htaccess rewrite rules.
+	 */
+	public function are_cookies_cacheable( array $cookies, ?array $settings = null ): bool {
+		if ( empty( $cookies ) ) {
+			return true;
+		}
+
+		$settings    = null !== $settings ? $settings : $this->get_settings();
+		$cookie_mode = isset( $settings['cookie_mode'] ) && 'strict' === $settings['cookie_mode'] ? 'strict' : 'allow_safe';
+
+		if ( 'strict' === $cookie_mode ) {
+			return false;
+		}
+
+		$sensitive = array_map( 'strtolower', Avinash_Static_Site_Rewrites::sensitive_cookie_prefixes() );
+		$extra     = isset( $settings['ignored_cookies'] ) && is_array( $settings['ignored_cookies'] ) ? $settings['ignored_cookies'] : array();
+		$allowed   = array_merge( Avinash_Static_Site_Rewrites::default_ignored_cookies(), $extra );
+
+		$exact    = array();
+		$prefixes = array();
+		foreach ( $allowed as $pattern ) {
+			$pattern = trim( (string) $pattern );
+			if ( '' === $pattern ) {
+				continue;
+			}
+			if ( '*' === substr( $pattern, -1 ) ) {
+				$prefixes[] = substr( $pattern, 0, -1 );
+			} else {
+				$exact[ $pattern ] = true;
+			}
+		}
+
+		foreach ( array_keys( $cookies ) as $cookie_name ) {
+			$name       = (string) $cookie_name;
+			$name_lower = strtolower( $name );
+
+			// Always reject sensitive WP/auth/commerce/session cookies first.
+			foreach ( $sensitive as $denied_prefix ) {
+				if ( 0 === strpos( $name_lower, $denied_prefix ) ) {
+					return false;
+				}
+			}
+
+			if ( isset( $exact[ $name ] ) ) {
+				continue;
+			}
+
+			$matched = false;
+			foreach ( $prefixes as $allowed_prefix ) {
+				if ( '' !== $allowed_prefix && 0 === strpos( $name, $allowed_prefix ) ) {
+					$matched = true;
+					break;
+				}
+			}
+
+			if ( ! $matched ) {
+				return false;
+			}
+		}
+
+		return true;
 	}
 
 	public function is_enabled(): bool {
@@ -350,8 +490,8 @@ class Avinash_Static_Site_Module {
 	}
 
 	private function is_cacheable_request( bool $is_build_request ): bool {
-		// Cookie/session content must never enter the shared public cache.
-		if ( ! empty( $_COOKIE ) || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ) {
+		// Sensitive or unknown session cookies must never enter the shared public cache.
+		if ( ! $this->are_cookies_cacheable( $_COOKIE ) || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ) {
 			return false;
 		}
 		if ( is_admin() || ( function_exists( 'wp_doing_ajax' ) && wp_doing_ajax() ) ) {

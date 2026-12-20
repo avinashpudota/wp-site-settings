@@ -247,9 +247,9 @@ final class Avinash_Live_Checklist {
 		<div class="<?php echo esc_attr( $root_class ); ?>" id="avinash-live-checklist">
 			<div class="avinash-live-widget__hero">
 				<div class="avinash-live-widget__hero-copy">
-					<span class="avinash-live-widget__eyebrow"><?php esc_html_e( 'Launch Readiness', 'site-settings-by-avinash' ); ?></span>
+					<span class="avinash-live-widget__eyebrow"><?php esc_html_e( 'Site Status', 'site-settings-by-avinash' ); ?></span>
 					<h3 class="avinash-live-widget__title">
-						<?php echo esc_html( $data['all_ready'] ? __( 'Site is Ready to Go Live', 'site-settings-by-avinash' ) : __( 'Action Needed Before Launch', 'site-settings-by-avinash' ) ); ?>
+						<?php echo esc_html( $data['all_ready'] ? __( 'Everything Looks Good', 'site-settings-by-avinash' ) : __( 'Action Needed Before Launch', 'site-settings-by-avinash' ) ); ?>
 					</h3>
 				</div>
 				<span class="avinash-live-pill <?php echo esc_attr( $data['all_ready'] ? 'is-ok' : 'is-warn' ); ?>">

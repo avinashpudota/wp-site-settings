@@ -603,6 +603,7 @@
 .avinash-field-row input[type="email"],
 .avinash-field-row input[type="password"],
 .avinash-field-row input[type="number"],
+.avinash-textarea,
 .avinash-test-row input,
 .avinash-search-input {
 	background: #fff;
@@ -616,6 +617,45 @@
 	padding: 8px 12px;
 	transition: border-color 0.15s ease, box-shadow 0.15s ease;
 	width: 100%;
+}
+
+.avinash-textarea {
+	font-family: "JetBrains Mono", Consolas, Monaco, monospace;
+	font-size: 12px;
+	resize: vertical;
+}
+
+.avinash-textarea:focus {
+	border-color: var(--ass-primary);
+	box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+	outline: none;
+}
+
+.avinash-details {
+	margin-top: 8px;
+}
+
+.avinash-details summary {
+	color: var(--ass-primary);
+	cursor: pointer;
+	font-size: 12px;
+	font-weight: 600;
+}
+
+.avinash-cookie-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-top: 8px;
+}
+
+.avinash-cookie-chips code {
+	background: #f1f5f9;
+	border: 1px solid var(--ass-border);
+	border-radius: 5px;
+	color: var(--ass-muted);
+	font-size: 11px;
+	padding: 2px 6px;
 }
 
 .avinash-search-input {

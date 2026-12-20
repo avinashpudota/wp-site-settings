@@ -370,6 +370,8 @@ final class Avinash_Site_Settings {
 				array(
 					'enabled'         => ! empty( $posted['static_enabled'] ),
 					'generation_mode' => isset( $posted['static_generation_mode'] ) ? sanitize_key( $posted['static_generation_mode'] ) : 'on_demand',
+					'cookie_mode'     => isset( $posted['static_cookie_mode'] ) ? sanitize_key( $posted['static_cookie_mode'] ) : 'allow_safe',
+					'ignored_cookies' => isset( $posted['static_ignored_cookies'] ) ? (string) $posted['static_ignored_cookies'] : '',
 				)
 			);
 			return;
@@ -1337,10 +1339,39 @@ final class Avinash_Site_Settings {
 					</div>
 				</div>
 
+				<div class="avinash-field-row">
+					<div>
+						<label><?php esc_html_e( 'Cookie Handling', 'site-settings-by-avinash' ); ?></label>
+						<p><?php esc_html_e( 'Allow analytics, chat widget, and consent cookies so returning visitors still hit LiteSpeed static cache without loading WordPress.', 'site-settings-by-avinash' ); ?></p>
+					</div>
+					<div class="avinash-radio-group avinash-radio-group--stacked">
+						<label><input type="radio" name="avinash_site_settings[static_cookie_mode]" value="allow_safe" <?php checked( $settings['cookie_mode'] ?? 'allow_safe', 'allow_safe' ); ?>> <?php esc_html_e( 'Allow analytics, chat & consent cookies (Recommended)', 'site-settings-by-avinash' ); ?></label>
+						<label><input type="radio" name="avinash_site_settings[static_cookie_mode]" value="strict" <?php checked( $settings['cookie_mode'] ?? 'allow_safe', 'strict' ); ?>> <?php esc_html_e( 'Strict: bypass cache if any cookie is present', 'site-settings-by-avinash' ); ?></label>
+					</div>
+				</div>
+
+				<div class="avinash-field-row">
+					<div>
+						<label for="avinash-static-ignored-cookies"><?php esc_html_e( 'Extra Allowed Cookies', 'site-settings-by-avinash' ); ?></label>
+						<p><?php esc_html_e( 'Optional custom chat/analytics cookie names or prefixes (use * at the end for prefixes), one per line. WordPress login, password, comment, WooCommerce, and PHP session cookies are always blocked.', 'site-settings-by-avinash' ); ?></p>
+					</div>
+					<div>
+						<textarea id="avinash-static-ignored-cookies" class="avinash-textarea" name="avinash_site_settings[static_ignored_cookies]" rows="4" spellcheck="false" placeholder="my_chat_*&#10;custom_consent_cookie"><?php echo esc_textarea( implode( "\n", isset( $settings['ignored_cookies'] ) && is_array( $settings['ignored_cookies'] ) ? $settings['ignored_cookies'] : array() ) ); ?></textarea>
+						<details class="avinash-details">
+							<summary><?php esc_html_e( 'View built-in allowed analytics, chat & consent cookies', 'site-settings-by-avinash' ); ?></summary>
+							<div class="avinash-cookie-chips">
+								<?php foreach ( Avinash_Static_Site_Rewrites::default_ignored_cookies() as $cookie_pattern ) : ?>
+									<code><?php echo esc_html( $cookie_pattern ); ?></code>
+								<?php endforeach; ?>
+							</div>
+						</details>
+					</div>
+				</div>
+
 				<div class="avinash-locked-row">
 					<span class="dashicons dashicons-shield-alt" aria-hidden="true"></span>
 					<strong><?php esc_html_e( 'Privacy & dynamic bypasses always active', 'site-settings-by-avinash' ); ?></strong>
-					<span><?php esc_html_e( 'Cookies, POST requests, wp-admin, wp-json, search, feeds, previews, query strings, password-protected/private posts, and WooCommerce sessions bypass cache.', 'site-settings-by-avinash' ); ?></span>
+					<span><?php esc_html_e( 'Logged-in users, password/comment/WooCommerce/PHP session cookies, unknown cookies, POST requests, wp-admin, wp-json, search, feeds, previews, query strings, and protected/private posts always bypass cache. Elementor CSS regenerations auto-clear the cache.', 'site-settings-by-avinash' ); ?></span>
 				</div>
 			</div>
 		</section>

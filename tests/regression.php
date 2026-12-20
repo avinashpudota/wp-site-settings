@@ -456,8 +456,56 @@ check( is_wp_error( $generator->generate_url( 'https://evil.example/page/' ) ) &
 check( is_wp_error( $generator->generate_url( 'https://example.org/page/' ) ), 'Generator must not cache a response rejected by capture' );
 check( 0 === $last_http[1]['redirection'], 'Build token never follows redirect' );
 check( 1 === $cache->writes, 'Generator never bypasses capture validation' );
-$rules = ( new Avinash_Static_Site_Rewrites() )->rules();
-check( 2 === count( array_keys( $rules, 'RewriteCond %{HTTP_COOKIE} ^$', true ) ), 'Both static rewrite routes bypass cookies' );
+$strict_rules = ( new Avinash_Static_Site_Rewrites() )->rules( array( 'cookie_mode' => 'strict' ) );
+check( 2 === count( array_keys( $strict_rules, 'RewriteCond %{HTTP_COOKIE} ^$', true ) ), 'Strict mode bypasses all cookies on both routes' );
+
+$safe_settings = array( 'cookie_mode' => 'allow_safe', 'ignored_cookies' => Avinash_Static_Site_Module::sanitize_ignored_cookies( "mychat_*\nsupport_banner\nwordpress_logged_in_*\nwp_*\nPHPSESSID\n*\na*" ) );
+check( array( 'mychat_*', 'support_banner' ) === $safe_settings['ignored_cookies'], 'Sanitizer keeps valid custom cookies and rejects sensitive/broad entries' );
+
+$allow_rules = ( new Avinash_Static_Site_Rewrites() )->rules( $safe_settings );
+$deny_lines = array_values( array_filter( $allow_rules, static function ( $line ) { return 0 === strpos( $line, 'RewriteCond %{HTTP_COOKIE} !' ); } ) );
+$allow_lines = array_values( array_filter( $allow_rules, static function ( $line ) { return 0 === strpos( $line, 'RewriteCond %{HTTP_COOKIE} ^' ); } ) );
+check( 2 === count( $deny_lines ) && 2 === count( $allow_lines ), 'Both static rewrite routes include sensitive-deny and allowlist guards' );
+
+$deny_pattern = '/' . substr( $deny_lines[0], strlen( 'RewriteCond %{HTTP_COOKIE} !' ), -strlen( ' [NC]' ) ) . '/i';
+$allow_pattern = '/' . substr( $allow_lines[0], strlen( 'RewriteCond %{HTTP_COOKIE} ' ) ) . '/';
+check( false === strpos( substr( $allow_lines[0], strlen( 'RewriteCond %{HTTP_COOKIE} ' ) ), ' ' ), 'No literal spaces in allowlist RewriteCond regex' );
+
+$cookie_allow_cases = array(
+	'' => array(),
+	'_ga=GA1.1.123.456' => array( '_ga' => 'GA1.1.123.456' ),
+	'_ga=1; _ga_ABC123=GS1.1; _gid=2; _gcl_au=3' => array( '_ga' => '1', '_ga_ABC123' => 'GS1.1', '_gid' => '2', '_gcl_au' => '3' ),
+	'_fbp=fb.1; _fbc=fb.2; _clck=abc; TawkConnectionTime=0; twk_uuid_123=xyz' => array( '_fbp' => 'fb.1', '_fbc' => 'fb.2', '_clck' => 'abc', 'TawkConnectionTime' => '0', 'twk_uuid_123' => 'xyz' ),
+	'crisp-client%2Fsession%2Fabc=1; intercom-id-xyz=2; hubspotutk=3; cookieyes-consent=yes; cmplz_banner-status=dismissed; __cf_bm=tok' => array( 'crisp-client%2Fsession%2Fabc' => '1', 'intercom-id-xyz' => '2', 'hubspotutk' => '3', 'cookieyes-consent' => 'yes', 'cmplz_banner-status' => 'dismissed', '__cf_bm' => 'tok' ),
+	'mychat_state=open; support_banner=1' => array( 'mychat_state' => 'open', 'support_banner' => '1' ),
+);
+foreach ( $cookie_allow_cases as $header => $cookie_arr ) {
+	$php_ok = $module->are_cookies_cacheable( $cookie_arr, $safe_settings );
+	$ht_ok  = 1 !== preg_match( $deny_pattern, $header ) && 1 === preg_match( $allow_pattern, $header );
+	check( $php_ok && $ht_ok, 'Safe cookie allowed in PHP and .htaccess: ' . ( '' === $header ? '(empty)' : $header ) );
+}
+
+$cookie_block_cases = array(
+	'wordpress_logged_in_hash=1' => array( 'wordpress_logged_in_hash' => '1' ),
+	'_ga=1; wordpress_logged_in_hash=1' => array( '_ga' => '1', 'wordpress_logged_in_hash' => '1' ),
+	'wordpress_sec_hash=1' => array( 'wordpress_sec_hash' => '1' ),
+	'wp-postpass_hash=1' => array( 'wp-postpass_hash' => '1' ),
+	'comment_author_hash=1' => array( 'comment_author_hash' => '1' ),
+	'wp_woocommerce_session_test=1' => array( 'wp_woocommerce_session_test' => '1' ),
+	'woocommerce_items_in_cart=1' => array( 'woocommerce_items_in_cart' => '1' ),
+	'PHPSESSID=abc123' => array( 'PHPSESSID' => 'abc123' ),
+	'_ga=1; custom_session=xyz' => array( '_ga' => '1', 'custom_session' => 'xyz' ),
+	'_gafoo=1' => array( '_gafoo' => '1' ),
+);
+foreach ( $cookie_block_cases as $header => $cookie_arr ) {
+	$php_blocked = ! $module->are_cookies_cacheable( $cookie_arr, $safe_settings );
+	$ht_blocked  = 1 === preg_match( $deny_pattern, $header ) || 1 !== preg_match( $allow_pattern, $header );
+	check( $php_blocked && $ht_blocked, 'Sensitive/unknown cookie blocked in PHP and .htaccess: ' . $header );
+}
+
+check( ! $module->are_cookies_cacheable( array( '_ga' => '1' ), array( 'cookie_mode' => 'strict' ) ), 'Strict mode blocks _ga in PHP' );
+check( ! empty( $hooks['elementor/core/files/clear_cache'] ), 'Elementor CSS regeneration clears static cache' );
+
 $stats = $cache->get_stats( array( array( 'size' => 1024 ), array( 'size' => 2048 ) ) );
 check( 2 === $stats['count'] && 3072 === $stats['size'], 'Cache get_stats computes file count and byte total' );
 define( 'DONOTCACHEPAGE', true );
