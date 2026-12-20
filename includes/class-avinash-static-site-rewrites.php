@@ -41,7 +41,7 @@ class Avinash_Static_Site_Rewrites {
 			$block_str = implode( "\n", $block ) . "\n\n";
 
 			$existing_content = file_exists( $file ) ? file_get_contents( $file ) : '';
-			$result = file_put_contents( $file, $block_str . $existing_content );
+			$result           = file_put_contents( $file, $block_str . ( false !== $existing_content ? $existing_content : '' ), LOCK_EX );
 		} else {
 			$result = insert_with_markers( $file, self::MARKER, $this->rules() );
 		}

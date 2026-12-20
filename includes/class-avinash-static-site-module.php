@@ -182,9 +182,18 @@ class Avinash_Static_Site_Module {
 		if ( ! $is_build_request ) {
 			$file = $this->cache->path_for_url( $this->capture_url );
 			if ( file_exists( $file ) ) {
+				$is_head = isset( $_SERVER['REQUEST_METHOD'] ) && 'HEAD' === $_SERVER['REQUEST_METHOD'];
+				if ( $is_head ) {
+					if ( ! headers_sent() ) {
+						header( 'X-Avinash-Static-Cache: PHP-HIT' );
+					}
+					exit;
+				}
 				$html = file_get_contents( $file );
 				if ( false !== $html ) {
-					header( 'X-Avinash-Static-Cache: PHP-HIT' );
+					if ( ! headers_sent() ) {
+						header( 'X-Avinash-Static-Cache: PHP-HIT' );
+					}
 					echo $html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 					exit;
 				}

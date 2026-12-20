@@ -3,43 +3,134 @@
 define( 'ABSPATH', __DIR__ . '/' );
 define( 'HOUR_IN_SECONDS', 3600 );
 define( 'MINUTE_IN_SECONDS', 60 );
+define( 'DAY_IN_SECONDS', 86400 );
+define( 'ARRAY_A', 'ARRAY_A' );
+
 $options = array();
+$transients = array();
 $caps = array( 'manage_options' => true, 'edit_plugins' => true, 'unfiltered_html' => true );
 $hooks = array();
+$dashboard_widgets = array();
+$wp_meta_boxes = array();
 $screen = (object) array( 'base' => 'dashboard' );
 $context = array();
 $nonce_valid = true;
 $checks = 0;
 $mail_calls = 0;
 $http_calls = 0;
+$deleted_revisions = array();
+$revisions_to_delete = array();
+$last_http = array();
+$release_data = array();
+$scheduled = array();
+$enqueued_styles = array();
 
 class TestStop extends RuntimeException {}
 class WP_Post { public $post_status = 'publish'; public $post_password = ''; }
 class WP_Error {
 	public $code;
-	public function __construct( $code, $message ) { $this->code = $code; }
+	public $message;
+	public function __construct( $code, $message ) { $this->code = $code; $this->message = $message; }
+	public function get_error_message() { return $this->message; }
+}
+class FakePHPMailer {
+	public $is_smtp = false;
+	public $Host = '';
+	public $Port = 0;
+	public $SMTPAuth = false;
+	public $Username = '';
+	public $Password = '';
+	public $SMTPSecure = '';
+	public $SMTPAutoTLS = true;
+	public $Timeout = 300;
+	public $from_email = '';
+	public $from_name = '';
+	public function isSMTP() { $this->is_smtp = true; }
+	public function setFrom( $email, $name = '', $auto = true ) { $this->from_email = $email; $this->from_name = $name; }
 }
 class TestDB {
 	public $posts = 'wp_posts';
+	public $postmeta = 'wp_postmeta';
+	public $comments = 'wp_comments';
+	public $options = 'wp_options';
 	public $last_error = '';
 	public $count = 0;
+	public $db_bytes = 12582912; // 12 MB
 	public $queries = 0;
+	public $optimized_sql = array();
+	public $optimize_error = '';
+	public $tables = array();
 	public function get_col( $sql ) { ++$this->queries; return $this->count ? range( 1, min( 11, $this->count ) ) : array(); }
+	public function get_var( $sql ) {
+		++$this->queries;
+		if ( '' !== $this->last_error ) {
+			return null;
+		}
+		if ( false !== strpos( $sql, 'COUNT(ID)' ) ) {
+			return (string) $this->count;
+		}
+		if ( false !== strpos( $sql, 'SUM(data_length + index_length)' ) ) {
+			return (string) $this->db_bytes;
+		}
+		if ( false !== strpos( $sql, 'SELECT table_name FROM information_schema.TABLES' ) ) {
+			if ( preg_match( "/table_name = '([^']+)'/", $sql, $matches ) ) {
+				return $matches[1];
+			}
+			return null;
+		}
+		return '0';
+	}
+	public function prepare( $query, ...$args ) {
+		foreach ( $args as $arg ) {
+			$replacement = is_int( $arg ) ? (string) $arg : "'" . addslashes( (string) $arg ) . "'";
+			$query = preg_replace( '/%[ds]/', $replacement, $query, 1 );
+		}
+		return $query;
+	}
+	public function esc_like( $text ) { return addcslashes( $text, '_%\\' ); }
+	public function get_results( $sql, $output = ARRAY_A ) {
+		++$this->queries;
+		if ( 0 === strpos( $sql, 'OPTIMIZE TABLE' ) ) {
+			$this->optimized_sql[] = $sql;
+			if ( '' !== $this->optimize_error ) {
+				return array( array( 'Msg_type' => 'error', 'Msg_text' => $this->optimize_error ) );
+			}
+			return array( array( 'Msg_type' => 'status', 'Msg_text' => 'OK' ) );
+		}
+		return $this->tables;
+	}
+	public function query( $sql ) {
+		++$this->queries;
+		if ( 0 === strpos( $sql, 'OPTIMIZE TABLE' ) ) {
+			$this->optimized_sql[] = $sql;
+		}
+		return '' === $this->last_error ? 1 : false;
+	}
 }
 $wpdb = new TestDB();
 $queried_post = new WP_Post();
+
 function add_action( $name, $callback, ...$args ) { $GLOBALS['hooks'][$name][] = $callback; }
 function add_filter( $name, $callback, ...$args ) { add_action( $name, $callback ); }
 function remove_action( ...$args ) {}
 function register_activation_hook( ...$args ) {}
 function register_deactivation_hook( ...$args ) {}
 function plugin_basename( $file ) { return basename( $file ); }
+function plugins_url( $path = '', $file = '' ) { return 'https://example.org/wp-content/plugins/wp-site-settings/' . ltrim( $path, '/' ); }
+function wp_enqueue_style( $handle, $src = '', ...$args ) { $GLOBALS['enqueued_styles'][$handle] = $src; }
+function wp_add_dashboard_widget( $id, $name, $callback ) {
+	$GLOBALS['dashboard_widgets'][$id] = array( 'name' => $name, 'callback' => $callback );
+	$GLOBALS['wp_meta_boxes']['dashboard']['normal']['core'][$id] = array( 'id' => $id, 'title' => $name, 'callback' => $callback );
+}
 function get_option( $name, $default = false ) { return $GLOBALS['options'][$name] ?? $default; }
 function update_option( $name, $value, ...$args ) { $GLOBALS['options'][$name] = $value; return true; }
 function add_option( $name, $value, ...$args ) { $GLOBALS['options'][$name] = $value; }
+function delete_option( $name ) { unset( $GLOBALS['options'][$name] ); }
+function get_transient( $name ) { return $GLOBALS['transients'][$name] ?? false; }
 function set_transient( $name, $value, ...$args ) { $GLOBALS['transients'][$name] = $value; }
 function delete_transient( $name ) { unset( $GLOBALS['transients'][$name] ); }
 function get_site_transient( $name ) { return $GLOBALS['release_data'] ?? array(); }
+function set_site_transient( $name, $value, ...$args ) { $GLOBALS['site_transients'][$name] = $value; }
 function current_user_can( $cap ) { return ! empty( $GLOBALS['caps'][$cap] ); }
 function is_network_admin() { return ! empty( $GLOBALS['context']['network'] ); }
 function is_user_admin() { return ! empty( $GLOBALS['context']['user_admin'] ); }
@@ -62,7 +153,18 @@ function is_account_page() { return ! empty( $GLOBALS['context']['account'] ); }
 function get_queried_object() { return $GLOBALS['queried_post']; }
 function get_post( $id ) { return $GLOBALS['queried_post']; }
 function get_permalink( $id ) { return 'https://example.org/page/'; }
-function get_posts( $args ) { return array( 42 ); }
+function get_posts( $args ) {
+	if ( isset( $args['post_type'] ) && 'revision' === $args['post_type'] ) {
+		$batch = $GLOBALS['revisions_to_delete'];
+		$GLOBALS['revisions_to_delete'] = array();
+		return $batch;
+	}
+	return array( 42 );
+}
+function wp_delete_post_revision( $id ) {
+	$GLOBALS['deleted_revisions'][] = $id;
+	return true;
+}
 function wp_is_post_revision( $id ) { return false; }
 function wp_is_post_autosave( $id ) { return false; }
 function wp_next_scheduled( ...$args ) { return false; }
@@ -79,30 +181,55 @@ function wp_parse_url( $url, $component = -1 ) { return parse_url( $url, $compon
 function get_bloginfo( $key ) { return 'Example Site'; }
 function wp_specialchars_decode( $text, $flags ) { return htmlspecialchars_decode( $text, $flags ); }
 function __( $text, ...$args ) { return $text; }
-function esc_html( $text ) { return htmlspecialchars( $text, ENT_QUOTES ); }
+function _n( $single, $plural, $number, ...$args ) { return 1 === (int) $number ? $single : $plural; }
+function esc_html( $text ) { return htmlspecialchars( (string) $text, ENT_QUOTES ); }
 function esc_attr( $text ) { return esc_html( $text ); }
 function esc_url( $text ) { return esc_html( $text ); }
 function esc_html__( $text, ...$args ) { return esc_html( $text ); }
 function esc_html_e( $text, ...$args ) { echo esc_html( $text ); }
-function wp_nonce_field( $action ) { echo '<input name="_wpnonce" value="test-nonce">'; }
+function esc_attr_e( $text, ...$args ) { echo esc_attr( $text ); }
+function esc_textarea( $text ) { return esc_html( $text ); }
+function number_format_i18n( $num ) { return number_format( $num ); }
+function size_format( $bytes, $decimals = 0 ) {
+	if ( $bytes >= 1048576 ) {
+		return number_format( $bytes / 1048576, $decimals ) . ' MB';
+	}
+	if ( $bytes >= 1024 ) {
+		return number_format( $bytes / 1024, $decimals ) . ' KB';
+	}
+	return $bytes . ' B';
+}
+function checked( $checked, $current = true, $display = true ) {
+	$res = (string) $checked === (string) $current ? ' checked="checked"' : '';
+	if ( $display ) { echo $res; }
+	return $res;
+}
+function wp_nonce_field( $action, $name = '_wpnonce' ) { echo '<input name="' . esc_attr( $name ) . '" value="test-nonce">'; }
 function check_admin_referer( ...$args ) { if ( ! $GLOBALS['nonce_valid'] ) { throw new TestStop( 'nonce', 403 ); } }
 function wp_die( $text, $title = '', $args = array() ) { throw new TestStop( $text, $args['response'] ?? 500 ); }
 function wp_get_referer() { return admin_url( 'plugins.php' ); }
 function wp_safe_redirect( $url ) { throw new TestStop( $url, 302 ); }
 function is_email( $value ) { return filter_var( $value, FILTER_VALIDATE_EMAIL ); }
 function wp_unslash( $value ) { return $value; }
-function sanitize_text_field( $value ) { return is_scalar( $value ) ? trim( strip_tags( $value ) ) : ''; }
+function sanitize_key( $value ) { return preg_replace( '/[^a-z0-9_\-]/', '', strtolower( (string) $value ) ); }
+function sanitize_text_field( $value ) { return is_scalar( $value ) ? trim( strip_tags( (string) $value ) ) : ''; }
 function sanitize_email( $value ) { return filter_var( $value, FILTER_SANITIZE_EMAIL ); }
 function absint( $value ) { return abs( (int) $value ); }
 function wp_mail( ...$args ) { ++$GLOBALS['mail_calls']; return true; }
 function is_wp_error( $value ) { return $value instanceof WP_Error; }
 function remove_query_arg( $keys, $url ) { return $url; }
-function add_query_arg( $key, $value, $url ) { return $url . '?' . $key . '=' . $value; }
+function add_query_arg( $key, $value = '', $url = '' ) {
+	if ( is_array( $key ) ) {
+		return $value . '?' . http_build_query( $key );
+	}
+	return $url . '?' . $key . '=' . $value;
+}
 function wp_safe_remote_get( $url, $args ) { ++$GLOBALS['http_calls']; $GLOBALS['last_http'] = array( $url, $args ); return array(); }
 function wp_remote_retrieve_response_code( $response ) { return 200; }
 function wp_remote_retrieve_body( $response ) { return '<html>' . str_repeat( 'content ', 30 ) . '</html>'; }
 
 require dirname( __DIR__ ) . '/site-settings-by-avinash.php';
+
 function check( $condition, $message ) {
 	++$GLOBALS['checks'];
 	if ( ! $condition ) { throw new RuntimeException( 'FAIL: ' . $message ); }
@@ -116,10 +243,16 @@ function stopped( callable $callback, $code ) {
 	try { $callback(); } catch ( TestStop $stop ) { check( $stop->getCode() === $code, 'Expected HTTP ' . $code ); return; }
 	check( false, 'Expected request to stop' );
 }
-function rendered( $checklist ) { ob_start(); $checklist->render(); return ob_get_clean(); }
+function rendered( $object, $method = 'render', ...$args ) {
+	ob_start();
+	$object->$method( ...$args );
+	return ob_get_clean();
+}
 
 $plugin = Avinash_Site_Settings::instance();
 $key = 'avinash_site_settings_options';
+
+// --- SMTP validation, hardening & inline test email notice ---
 check( ! $plugin->is_smtp_ready(), 'Fresh installation is inactive' );
 $options[$key] = array( 'smtp_password' => 'secret' );
 check( $plugin->is_smtp_ready(), 'Complete configuration is active' );
@@ -142,10 +275,36 @@ check( ! $plugin->is_smtp_ready(), 'Disabled SMTP inactive' );
 $_POST = array( 'avinash_test_email' => 'test@example.org' );
 invoke( $plugin, 'send_test_email' );
 check( 0 === $mail_calls, 'Disabled SMTP must not test through fallback mail' );
-$options[$key] = array_merge( $good, array( 'smtp_username' => 'apikey' ) );
+check( isset( $transients['avinash_site_settings_test_email_notice'] ) && 'error' === $transients['avinash_site_settings_test_email_notice']['type'], 'Test email error stored in dedicated test notice' );
+check( ! isset( $transients['avinash_site_settings_notice'] ), 'Test email notice not put in top global banner' );
+
+$options[$key] = array_merge( $good, array( 'smtp_username' => 'apikey', 'smtp_host' => '  mail.example.org  ', 'smtp_encryption' => 'none' ) );
 check( $plugin->is_smtp_ready(), 'Provider usernames need not be email addresses' );
+$mailer = new FakePHPMailer();
+$plugin->configure_phpmailer( $mailer );
+check( $mailer->is_smtp && 'mail.example.org' === $mailer->Host, 'PHPMailer host trimmed and SMTP enabled' );
+check( '' === $mailer->SMTPSecure && false === $mailer->SMTPAutoTLS, 'Encryption none disables SMTPAutoTLS' );
+check( 15 === $mailer->Timeout, 'PHPMailer timeout hardened to 15s' );
+
+$options[$key] = array_merge( $good, array( 'smtp_encryption' => 'tls' ) );
+$mailer2 = new FakePHPMailer();
+$plugin->configure_phpmailer( $mailer2 );
+check( 'tls' === $mailer2->SMTPSecure && true === $mailer2->SMTPAutoTLS, 'TLS enables SMTPAutoTLS' );
+
 invoke( $plugin, 'send_test_email' );
 check( 1 === $mail_calls, 'Ready SMTP sends test' );
+$test_notice = $transients['avinash_site_settings_test_email_notice'];
+check( 'success' === $test_notice['type'] && 'Test email sent successfully.' === $test_notice['message'], 'Test email success stored in dedicated notice' );
+check( ! isset( $transients['avinash_site_settings_notice'] ), 'Success test email notice not duplicated at top' );
+
+ob_start();
+invoke( $plugin, 'render_test_email_panel', $test_notice );
+$test_panel_html = ob_get_clean();
+$row_pos = strpos( $test_panel_html, 'avinash-test-row' );
+$msg_pos = strpos( $test_panel_html, 'Test email sent successfully.' );
+check( false !== $row_pos && false !== $msg_pos && $msg_pos > $row_pos, 'Test email success message renders directly BELOW send test mail controls' );
+check( false !== strpos( $test_panel_html, 'test@example.org' ), 'Test email recipient displayed in result card' );
+
 $_POST = array( 'avinash_site_settings' => array( 'smtp_enabled' => 1, 'smtp_password' => '' ) );
 invoke( $plugin, 'save_settings', 'smtp' );
 check( 'secret' === $options[$key]['smtp_password'], 'Blank password preserves secret' );
@@ -154,48 +313,74 @@ invoke( $plugin, 'save_settings', 'smtp' );
 check( '' === $options[$key]['smtp_password'] && ! $plugin->is_smtp_ready(), 'Explicit removal clears password' );
 $options[$key] = $good;
 
-$checklist = new Avinash_Live_Checklist( array( $plugin, 'is_smtp_ready' ) );
-foreach ( array( 'dashboard', 'plugins', 'edit', 'users', 'toplevel_page_avinash-site-settings' ) as $base ) {
-	$screen->base = $base;
-	check( $checklist->should_show(), 'Visible on ' . $base );
-}
-foreach ( array( 'post', 'site-editor', 'widgets', 'customize', 'term', 'user-edit', 'theme-editor', 'plugin-editor' ) as $base ) {
-	$screen->base = $base;
-	check( ! $checklist->should_show(), 'Hidden on editor ' . $base );
-}
-$screen->base = 'dashboard';
+// --- Move to Live Dashboard Widget (no admin_notices banner!) ---
+check( empty( $hooks['admin_notices'] ), 'Old admin_notices banner removed' );
+check( ! empty( $hooks['wp_dashboard_setup'] ), 'Dashboard widget setup hook registered automatically' );
+$checklist = new Avinash_Live_Checklist(
+	array( $plugin, 'is_smtp_ready' ),
+	array(
+		'smtp_meta' => array( $plugin, 'get_smtp_summary' ),
+		'asset_url' => plugins_url( 'assets/dashboard-widget.css', __FILE__ ),
+	)
+);
+$checklist->register_dashboard_widget();
+check( isset( $dashboard_widgets[ Avinash_Live_Checklist::WIDGET_ID ] ), 'Widget registered via wp_add_dashboard_widget' );
+check( isset( $wp_meta_boxes['dashboard']['normal']['high'][ Avinash_Live_Checklist::WIDGET_ID ] ), 'Widget prioritized to top of dashboard' );
+
+$checklist->enqueue_dashboard_assets( 'edit.php' );
+check( ! isset( $enqueued_styles['avinash-live-checklist-dashboard'] ), 'Dashboard widget CSS skipped outside index.php' );
+$checklist->enqueue_dashboard_assets( 'index.php' );
+check( isset( $enqueued_styles['avinash-live-checklist-dashboard'] ), 'Dashboard widget CSS loaded on index.php' );
+
 foreach ( array( 0, 10, 11, 1000 ) as $count ) {
 	$wpdb->count = $count;
 	$html = rendered( $checklist );
 	check( false !== strpos( $html, $count <= 10 ? '>Optimized<' : '>Not Optimized<' ), 'Revision boundary ' . $count );
+	check( false !== strpos( $html, '>' . number_format( $count ) . '<' ), 'Current revisions count rendered: ' . $count );
+	check( false !== strpos( $html, '12.0 MB' ), 'Database size rendered' );
 	check( false !== strpos( $html, '>Active<' ), 'SMTP status rendered' );
 	check( false === strpos( $html, 'secret' ), 'Password never rendered' );
 }
+$options[$key] = array_merge( $good, array( 'smtp_enabled' => false ) );
+check( false !== strpos( rendered( $checklist ), '>Inactive<' ), 'Inactive SMTP status rendered in widget' );
+$options[$key] = $good;
+
 $wpdb->last_error = 'query failed';
-check( false !== strpos( rendered( $checklist ), '>Not Optimized<' ), 'Database error cannot show success' );
+$err_html = rendered( $checklist );
+check( false !== strpos( $err_html, '>Not Optimized<' ) && false !== strpos( $err_html, '>Unavailable<' ), 'Database error cannot show Optimized' );
 $wpdb->last_error = '';
+
 $caps['manage_options'] = false;
 $queries = $wpdb->queries;
-check( '' === rendered( $checklist ) && $queries === $wpdb->queries, 'Unauthorized users get no notice or DB query' );
-stopped( function () use ( $checklist ) { $checklist->dismiss(); }, 403 );
+check( '' === rendered( $checklist ) && $queries === $wpdb->queries, 'Unauthorized users get no widget or DB query' );
 $caps['manage_options'] = true;
-$_SERVER['REQUEST_METHOD'] = 'GET';
-stopped( function () use ( $checklist ) { $checklist->dismiss(); }, 405 );
-$_SERVER['REQUEST_METHOD'] = 'POST';
-$nonce_valid = false;
-stopped( function () use ( $checklist ) { $checklist->dismiss(); }, 403 );
-check( ! get_option( Avinash_Live_Checklist::DISMISSED_OPTION ), 'Rejected dismissal never persists' );
-$nonce_valid = true;
-stopped( function () use ( $checklist ) { $checklist->dismiss(); }, 302 );
-check( ! $checklist->should_show(), 'Dismissal hides notice' );
-unset( $options[$key] ); // Same option deletion as Reset Defaults.
-$another_request = new Avinash_Live_Checklist( array( $plugin, 'is_smtp_ready' ) );
-check( ! $another_request->should_show(), 'Dismissal persists for another administrator/request after reset' );
-unset( $options[Avinash_Live_Checklist::DISMISSED_OPTION] );
 $context['network'] = true;
-check( ! $checklist->should_show(), 'No misleading network-wide status' );
+check( ! $checklist->can_display(), 'Widget hidden on network admin' );
 $context = array();
 
+// --- DB Optimization: auto-optimize posts & postmeta after revision removal ---
+$db = new Avinash_DB_Optimizer();
+$revisions_to_delete = array( 101, 102, 103 );
+$wpdb->optimized_sql = array();
+$rev_result = $db->delete_post_revisions();
+check( 3 === $rev_result['deleted'] && 3 === count( $deleted_revisions ), 'Revisions deleted in batch' );
+check( in_array( 'OPTIMIZE TABLE `wp_posts`', $wpdb->optimized_sql, true ), 'wp_posts auto-optimized after revision removal' );
+check( in_array( 'OPTIMIZE TABLE `wp_postmeta`', $wpdb->optimized_sql, true ), 'wp_postmeta auto-optimized after revision removal' );
+check( 'success' === $rev_result['type'] && false !== strpos( $rev_result['message'], 'wp_posts' ) && false !== strpos( $rev_result['message'], 'wp_postmeta' ), 'Notice reports auto-optimized tables' );
+
+$wpdb->optimized_sql = array();
+$wpdb->optimize_error = 'Access denied';
+$fail_result = $db->delete_post_revisions();
+check( 'error' === $fail_result['type'] && 2 === count( $fail_result['failed_tables'] ), 'MySQL Msg_type error reported properly' );
+$wpdb->optimize_error = '';
+
+$context['multisite'] = true;
+$wpdb->optimized_sql = array();
+$ms_result = $db->delete_post_revisions();
+check( $ms_result['skipped_optimize'] && empty( $wpdb->optimized_sql ), 'Multisite site admin skips shared table auto-optimize' );
+$context = array();
+
+// --- Code editing & multisite boundaries ---
 foreach ( array( 'functions' => 'edit_plugins', 'scripts' => 'unfiltered_html' ) as $tab => $cap ) {
 	$caps[$cap] = false;
 	$before = $options;
@@ -205,17 +390,21 @@ foreach ( array( 'functions' => 'edit_plugins', 'scripts' => 'unfiltered_html' )
 }
 $context['multisite'] = true;
 stopped( function () use ( $plugin ) { invoke( $plugin, 'optimize_database_table' ); }, 403 );
+stopped( function () use ( $plugin ) { invoke( $plugin, 'optimize_all_database_tables' ); }, 403 );
 check( array() === invoke( $plugin, 'get_database_tables' ), 'Site admins cannot enumerate shared database tables' );
 $context = array();
+
+// --- Plugin updater metadata ---
 check( empty( $hooks['auto_update_plugin'] ), 'Automatic updates respect WordPress setting' );
-$update_state = (object) array( 'checked' => array( 'site-settings-by-avinash.php' => '1.2.0' ) );
+$update_state = (object) array( 'checked' => array( 'site-settings-by-avinash.php' => '2.0.0' ) );
 $update_state = $plugin->check_for_plugin_update( $update_state );
 check( isset( $update_state->no_update['site-settings-by-avinash.php'] ), 'Auto-update toggle available without a newer release' );
-$release_data = array( 'version' => '1.3.0', 'package' => 'https://example.org/release.zip', 'details_url' => 'https://example.org', 'tested' => '', 'published_at' => '', 'name' => 'Test release' );
+$release_data = array( 'version' => '2.1.0', 'package' => 'https://example.org/release.zip', 'details_url' => 'https://example.org', 'tested' => '', 'published_at' => '', 'name' => 'Test release' );
 $update_state = $plugin->check_for_plugin_update( $update_state );
-check( '1.3.0' === $update_state->response['site-settings-by-avinash.php']->new_version, 'Newer release offered' );
+check( '2.1.0' === $update_state->response['site-settings-by-avinash.php']->new_version, 'Newer release offered' );
 check( ! isset( $update_state->no_update['site-settings-by-avinash.php'] ), 'New release clears no-update entry' );
 
+// --- Static site cache privacy & guards ---
 class MemoryCache extends Avinash_Static_Site_Cache {
 	public $clears = 0;
 	public $writes = 0;
@@ -269,6 +458,8 @@ check( 0 === $last_http[1]['redirection'], 'Build token never follows redirect' 
 check( 1 === $cache->writes, 'Generator never bypasses capture validation' );
 $rules = ( new Avinash_Static_Site_Rewrites() )->rules();
 check( 2 === count( array_keys( $rules, 'RewriteCond %{HTTP_COOKIE} ^$', true ) ), 'Both static rewrite routes bypass cookies' );
+$stats = $cache->get_stats( array( array( 'size' => 1024 ), array( 'size' => 2048 ) ) );
+check( 2 === $stats['count'] && 3072 === $stats['size'], 'Cache get_stats computes file count and byte total' );
 define( 'DONOTCACHEPAGE', true );
 check( ! invoke( $module, 'is_cacheable_request', true ), 'Explicit cache opt-out respected' );
 $module->capture_html( $html );
@@ -277,4 +468,5 @@ define( 'AVINASH_SITE_SETTINGS_DISABLE_CUSTOM_FUNCTIONS', true );
 $options[$key] = array( 'custom_functions' => array( array( 'enabled' => true, 'code' => 'throw new RuntimeException("must not execute");', 'title' => 'Bad code' ) ) );
 $plugin->load_custom_functions();
 check( empty( $GLOBALS['transients']['avinash_site_settings_php_error'] ), 'Recovery switch prevents code execution' );
+
 echo "PASS: {$checks} regression checks\n";

@@ -68,36 +68,69 @@ class Avinash_Static_Site_Cache {
 	public function delete_url( string $url ): void {
 		$file = $this->path_for_url( $url );
 		if ( file_exists( $file ) ) {
-			unlink( $file );
+			@unlink( $file );
 		}
 
 		$index = $this->get_index();
 		$key   = sha1( $this->normalize_url( $url ) );
-		unset( $index[ $key ] );
-		update_option( Avinash_Static_Site_Module::CACHE_INDEX_OPTION, $index, false );
+		if ( isset( $index[ $key ] ) ) {
+			unset( $index[ $key ] );
+			update_option( Avinash_Static_Site_Module::CACHE_INDEX_OPTION, $index, false );
+		}
 	}
 
 	public function clear(): void {
 		$this->ensure_cache_dir();
 
-		$iterator = new RecursiveIteratorIterator(
-			new RecursiveDirectoryIterator( $this->root, FilesystemIterator::SKIP_DOTS ),
-			RecursiveIteratorIterator::CHILD_FIRST
-		);
+		if ( is_dir( $this->root ) ) {
+			$iterator = new RecursiveIteratorIterator(
+				new RecursiveDirectoryIterator( $this->root, FilesystemIterator::SKIP_DOTS ),
+				RecursiveIteratorIterator::CHILD_FIRST
+			);
 
-		foreach ( $iterator as $item ) {
-			if ( 'index.php' === $item->getFilename() ) {
-				continue;
-			}
+			foreach ( $iterator as $item ) {
+				if ( 'index.php' === $item->getFilename() ) {
+					continue;
+				}
 
-			if ( $item->isDir() ) {
-				@rmdir( $item->getPathname() );
-			} else {
-				@unlink( $item->getPathname() );
+				if ( $item->isDir() ) {
+					@rmdir( $item->getPathname() );
+				} else {
+					@unlink( $item->getPathname() );
+				}
 			}
 		}
 
-		update_option( Avinash_Static_Site_Module::CACHE_INDEX_OPTION, array(), false );
+		$index = $this->get_index();
+		if ( ! empty( $index ) ) {
+			update_option( Avinash_Static_Site_Module::CACHE_INDEX_OPTION, array(), false );
+		}
+	}
+
+	/**
+	 * Returns total cached file count and cumulative size in bytes.
+	 *
+	 * @param array|null $files Optional prefetched output from list_files().
+	 * @return array{count:int,size:int}
+	 */
+	public function get_stats( ?array $files = null ): array {
+		if ( null === $files && ! is_dir( $this->root ) ) {
+			return array(
+				'count' => 0,
+				'size'  => 0,
+			);
+		}
+		$list = null !== $files ? $files : $this->list_files();
+		$size = 0;
+
+		foreach ( $list as $file ) {
+			$size += max( 0, (int) ( $file['size'] ?? 0 ) );
+		}
+
+		return array(
+			'count' => count( $list ),
+			'size'  => $size,
+		);
 	}
 
 	public function list_files(): array {

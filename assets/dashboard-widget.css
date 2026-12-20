@@ -1,0 +1,343 @@
+#avinash_move_to_live_widget .inside {
+	margin: 0;
+	padding: 0;
+}
+
+.avinash-live-widget {
+	--alw-bg: #ffffff;
+	--alw-surface: #f8fafc;
+	--alw-border: #e2e8f0;
+	--alw-text: #0f172a;
+	--alw-muted: #475569;
+	--alw-subtle: #64748b;
+	--alw-ok: #059669;
+	--alw-ok-bg: #ecfdf5;
+	--alw-ok-border: #a7f3d0;
+	--alw-warn: #d97706;
+	--alw-warn-bg: #fffbeb;
+	--alw-warn-border: #fde68a;
+	--alw-primary: #2563eb;
+	--alw-primary-dark: #1d4ed8;
+	background: var(--alw-bg);
+	color: var(--alw-text);
+	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen-Sans, Ubuntu, Cantarell, sans-serif;
+	padding: 16px;
+}
+
+.avinash-live-widget * {
+	box-sizing: border-box;
+}
+
+.avinash-live-widget--embedded {
+	padding: 0;
+}
+
+.avinash-live-widget__hero {
+	align-items: flex-start;
+	display: flex;
+	gap: 12px;
+	justify-content: space-between;
+	margin-bottom: 12px;
+}
+
+.avinash-live-widget__eyebrow {
+	color: var(--alw-subtle);
+	display: block;
+	font-size: 11px;
+	font-weight: 700;
+	letter-spacing: 0.06em;
+	margin-bottom: 2px;
+	text-transform: uppercase;
+}
+
+.avinash-live-widget__title {
+	color: var(--alw-text);
+	font-size: 15px;
+	font-weight: 700;
+	line-height: 1.3;
+	margin: 0;
+}
+
+.avinash-live-pill {
+	align-items: center;
+	border-radius: 999px;
+	display: inline-flex;
+	flex-shrink: 0;
+	font-size: 11px;
+	font-weight: 700;
+	line-height: 1;
+	padding: 6px 10px;
+	white-space: nowrap;
+}
+
+.avinash-live-pill.is-ok {
+	background: var(--alw-ok-bg);
+	border: 1px solid var(--alw-ok-border);
+	color: #065f46;
+}
+
+.avinash-live-pill.is-warn {
+	background: var(--alw-warn-bg);
+	border: 1px solid var(--alw-warn-border);
+	color: #92400e;
+}
+
+.avinash-live-progress {
+	background: #e2e8f0;
+	border-radius: 999px;
+	height: 6px;
+	margin-bottom: 16px;
+	overflow: hidden;
+	width: 100%;
+}
+
+.avinash-live-progress__bar {
+	border-radius: 999px;
+	display: block;
+	height: 100%;
+	transition: width 0.25s ease;
+}
+
+.avinash-live-progress__bar.is-ok {
+	background: linear-gradient(90deg, #10b981, #059669);
+}
+
+.avinash-live-progress__bar.is-warn {
+	background: linear-gradient(90deg, #f59e0b, #d97706);
+}
+
+.avinash-live-items {
+	display: grid;
+	gap: 12px;
+}
+
+.avinash-live-widget--embedded .avinash-live-items {
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.avinash-live-item {
+	background: var(--alw-surface);
+	border: 1px solid var(--alw-border);
+	border-radius: 10px;
+	display: flex;
+	gap: 12px;
+	padding: 14px;
+	transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.avinash-live-item:hover {
+	border-color: #cbd5e1;
+	box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+.avinash-live-item.is-ok {
+	border-left: 3px solid var(--alw-ok);
+}
+
+.avinash-live-item.is-warn {
+	border-left: 3px solid var(--alw-warn);
+}
+
+.avinash-live-item__icon {
+	align-items: center;
+	border-radius: 8px;
+	display: flex;
+	flex-shrink: 0;
+	height: 36px;
+	justify-content: center;
+	width: 36px;
+}
+
+.avinash-live-item.is-ok .avinash-live-item__icon {
+	background: var(--alw-ok-bg);
+	color: var(--alw-ok);
+}
+
+.avinash-live-item.is-warn .avinash-live-item__icon {
+	background: var(--alw-warn-bg);
+	color: var(--alw-warn);
+}
+
+.avinash-live-item__icon .dashicons {
+	font-size: 18px;
+	height: 18px;
+	width: 18px;
+}
+
+.avinash-live-item__body {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-width: 0;
+}
+
+.avinash-live-item__head {
+	align-items: center;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	justify-content: space-between;
+	margin-bottom: 4px;
+}
+
+.avinash-live-item__head strong {
+	color: var(--alw-text);
+	font-size: 13px;
+	font-weight: 700;
+}
+
+.avinash-live-badge {
+	align-items: center;
+	border-radius: 999px;
+	display: inline-flex;
+	font-size: 11px;
+	font-weight: 700;
+	gap: 5px;
+	line-height: 1;
+	padding: 4px 8px;
+}
+
+.avinash-live-badge.is-ok {
+	background: var(--alw-ok-bg);
+	color: #065f46;
+}
+
+.avinash-live-badge.is-warn {
+	background: var(--alw-warn-bg);
+	color: #92400e;
+}
+
+.avinash-live-dot {
+	background: currentColor;
+	border-radius: 50%;
+	display: inline-block;
+	height: 6px;
+	width: 6px;
+}
+
+.avinash-live-dot.is-ok {
+	background: var(--alw-ok);
+}
+
+.avinash-live-dot.is-muted {
+	background: #94a3b8;
+}
+
+.avinash-live-item__desc {
+	color: var(--alw-muted);
+	font-size: 12px;
+	line-height: 1.45;
+	margin: 0 0 10px;
+}
+
+.avinash-live-stats {
+	display: grid;
+	gap: 8px;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	margin-bottom: 12px;
+}
+
+.avinash-live-stat {
+	background: #ffffff;
+	border: 1px solid var(--alw-border);
+	border-radius: 8px;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding: 8px 10px;
+}
+
+.avinash-live-stat.is-warn {
+	background: var(--alw-warn-bg);
+	border-color: var(--alw-warn-border);
+}
+
+.avinash-live-stat__label {
+	color: var(--alw-subtle);
+	font-size: 10px;
+	font-weight: 700;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+}
+
+.avinash-live-stat__value {
+	color: var(--alw-text);
+	font-size: 15px;
+	font-weight: 800;
+	line-height: 1.2;
+}
+
+.avinash-live-stat.is-warn .avinash-live-stat__value {
+	color: #92400e;
+}
+
+.avinash-live-item__actions {
+	margin-top: auto;
+}
+
+.avinash-live-btn {
+	align-items: center;
+	background: #ffffff;
+	border: 1px solid #cbd5e1;
+	border-radius: 6px;
+	color: var(--alw-primary);
+	display: inline-flex;
+	font-size: 12px;
+	font-weight: 600;
+	gap: 5px;
+	line-height: 1;
+	padding: 6px 10px;
+	text-decoration: none;
+	transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.avinash-live-btn:hover,
+.avinash-live-btn:focus {
+	background: #eff6ff;
+	border-color: var(--alw-primary);
+	box-shadow: none;
+	color: var(--alw-primary-dark);
+}
+
+.avinash-live-widget__footer {
+	align-items: center;
+	border-top: 1px solid var(--alw-border);
+	display: flex;
+	flex-wrap: wrap;
+	gap: 10px;
+	justify-content: space-between;
+	margin-top: 14px;
+	padding-top: 12px;
+}
+
+.avinash-live-meta {
+	align-items: center;
+	color: var(--alw-muted);
+	display: inline-flex;
+	font-size: 12px;
+	font-weight: 600;
+	gap: 6px;
+	text-decoration: none;
+}
+
+.avinash-live-meta:hover {
+	color: var(--alw-text);
+}
+
+.avinash-live-footer-link {
+	color: var(--alw-primary);
+	font-size: 12px;
+	font-weight: 600;
+	text-decoration: none;
+}
+
+.avinash-live-footer-link:hover {
+	color: var(--alw-primary-dark);
+	text-decoration: underline;
+}
+
+@media (max-width: 782px) {
+	.avinash-live-widget--embedded .avinash-live-items {
+		grid-template-columns: 1fr;
+	}
+}

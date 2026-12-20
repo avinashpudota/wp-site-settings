@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Site Settings
- * Description: Lightweight personal utility plugin for SMTP, scripts, custom functions, and database maintenance.
- * Version: 1.2.0
+ * Description: All-in-one lightweight WordPress utility for SMTP, header/footer scripts, custom PHP snippets, static HTML caching, database optimization, and launch readiness.
+ * Version: 2.0.0
  * Author: Avinash
  * Update URI: https://github.com/avinashpudota/wp-site-settings
  * Requires at least: 6.0
@@ -18,26 +18,39 @@ require_once __DIR__ . '/includes/class-avinash-static-site-cache.php';
 require_once __DIR__ . '/includes/class-avinash-static-site-rewrites.php';
 require_once __DIR__ . '/includes/class-avinash-static-site-generator.php';
 require_once __DIR__ . '/includes/class-avinash-static-site-module.php';
+require_once __DIR__ . '/includes/class-avinash-db-optimizer.php';
 require_once __DIR__ . '/includes/class-avinash-live-checklist.php';
 
 final class Avinash_Site_Settings {
-	private const VERSION          = '1.2.0';
-	private const OPTION_NAME      = 'avinash_site_settings_options';
-	private const NOTICE_TRANSIENT = 'avinash_site_settings_notice';
-	private const UPDATE_TRANSIENT = 'avinash_site_settings_github_update';
-	private const PAGE_SLUG        = 'avinash-site-settings';
-	private const NONCE_ACTION     = 'avinash_site_settings_action';
-	private const NONCE_NAME       = 'avinash_site_settings_nonce';
-	private const GITHUB_OWNER     = 'avinashpudota';
-	private const GITHUB_REPO      = 'wp-site-settings';
-	private const GITHUB_BRANCH    = 'master';
-	private const REQUIRES_WP      = '6.0';
-	private const REQUIRES_PHP     = '7.4';
+	private const VERSION                     = '2.0.0';
+	private const OPTION_NAME                 = 'avinash_site_settings_options';
+	private const NOTICE_TRANSIENT            = 'avinash_site_settings_notice';
+	private const TEST_EMAIL_NOTICE_TRANSIENT = 'avinash_site_settings_test_email_notice';
+	private const PHP_ERROR_TRANSIENT         = 'avinash_site_settings_php_error';
+	private const UPDATE_TRANSIENT            = 'avinash_site_settings_github_update';
+	private const PAGE_SLUG                   = 'avinash-site-settings';
+	private const NONCE_ACTION                = 'avinash_site_settings_action';
+	private const NONCE_NAME                  = 'avinash_site_settings_nonce';
+	private const GITHUB_OWNER                = 'avinashpudota';
+	private const GITHUB_REPO                 = 'wp-site-settings';
+	private const GITHUB_BRANCH               = 'master';
+	private const REQUIRES_WP                 = '6.0';
+	private const REQUIRES_PHP                = '7.4';
+	private const SMTP_TIMEOUT_SECONDS        = 15;
 
 	private static $instance = null;
 
 	/** @var Avinash_Static_Site_Module */
 	private $static_site;
+
+	/** @var Avinash_DB_Optimizer */
+	private $db;
+
+	/** @var Avinash_Live_Checklist */
+	private $checklist;
+
+	/** @var array|null */
+	private $defaults_cache = null;
 
 	public static function instance(): self {
 		if ( null === self::$instance ) {
@@ -49,7 +62,17 @@ final class Avinash_Site_Settings {
 
 	private function __construct() {
 		$this->static_site = Avinash_Static_Site_Module::instance();
-		new Avinash_Live_Checklist( array( $this, 'is_smtp_ready' ) );
+		$this->db          = new Avinash_DB_Optimizer();
+		$this->checklist   = new Avinash_Live_Checklist(
+			array( $this, 'is_smtp_ready' ),
+			array(
+				'db_metrics'     => array( $this->db, 'get_metrics' ),
+				'smtp_meta'      => array( $this, 'get_smtp_summary' ),
+				'static_enabled' => array( $this->static_site, 'is_enabled' ),
+				'version'        => self::VERSION,
+				'asset_url'      => function_exists( 'plugins_url' ) ? plugins_url( 'assets/dashboard-widget.css', __FILE__ ) : '',
+			)
+		);
 
 		add_action( 'admin_menu', array( $this, 'register_menu' ) );
 		add_action( 'admin_init', array( $this, 'handle_admin_actions' ) );
@@ -151,7 +174,7 @@ final class Avinash_Site_Settings {
 			'tested'        => $release['tested'],
 			'last_updated'  => $release['published_at'],
 			'sections'      => array(
-				'description' => __( 'Lightweight personal utility plugin for SMTP, scripts, custom functions, and database maintenance.', 'site-settings-by-avinash' ),
+				'description' => __( 'All-in-one lightweight WordPress utility for SMTP, header/footer scripts, custom PHP snippets, static HTML caching, database optimization, and launch readiness.', 'site-settings-by-avinash' ),
 				'changelog'   => wp_kses_post( wpautop( $release['body'] ) ),
 			),
 		);
@@ -204,9 +227,16 @@ final class Avinash_Site_Settings {
 		}
 
 		wp_enqueue_style(
+			'avinash-live-checklist-dashboard',
+			plugins_url( 'assets/dashboard-widget.css', __FILE__ ),
+			array(),
+			self::VERSION
+		);
+
+		wp_enqueue_style(
 			'avinash-site-settings-admin',
 			plugins_url( 'assets/admin.css', __FILE__ ),
-			array(),
+			array( 'avinash-live-checklist-dashboard' ),
 			self::VERSION
 		);
 
@@ -230,22 +260,25 @@ final class Avinash_Site_Settings {
 
 		check_admin_referer( self::NONCE_ACTION, self::NONCE_NAME );
 
-		$action = sanitize_key( wp_unslash( $_POST['avinash_site_settings_action'] ) );
-		$tab    = isset( $_POST['avinash_site_settings_tab'] ) ? sanitize_key( wp_unslash( $_POST['avinash_site_settings_tab'] ) ) : 'smtp';
+		$action   = sanitize_key( wp_unslash( $_POST['avinash_site_settings_action'] ) );
+		$tab      = isset( $_POST['avinash_site_settings_tab'] ) ? sanitize_key( wp_unslash( $_POST['avinash_site_settings_tab'] ) ) : 'overview';
+		$fragment = '';
 
 		switch ( $action ) {
 			case 'save':
 				$this->save_settings( $tab );
-				$this->set_notice( __( 'Settings saved.', 'site-settings-by-avinash' ), 'success' );
+				$this->set_notice( __( 'Settings saved successfully.', 'site-settings-by-avinash' ), 'success' );
 				break;
 			case 'reset':
 				delete_option( self::OPTION_NAME );
+				$this->defaults_cache = null;
 				$this->set_notice( __( 'Defaults restored. Enter your SMTP password to activate sending.', 'site-settings-by-avinash' ), 'success' );
 				$tab = 'smtp';
 				break;
 			case 'test_email':
 				$this->send_test_email();
-				$tab = 'smtp';
+				$tab      = 'smtp';
+				$fragment = '#avinash-test-email-section';
 				break;
 			case 'optimize_revisions':
 				$this->delete_post_revisions();
@@ -263,6 +296,10 @@ final class Avinash_Site_Settings {
 				$this->optimize_database_table();
 				$tab = 'database';
 				break;
+			case 'optimize_all_tables':
+				$this->optimize_all_database_tables();
+				$tab = 'database';
+				break;
 			case 'static_regenerate':
 				$this->regenerate_static_site();
 				$tab = 'static';
@@ -277,15 +314,15 @@ final class Avinash_Site_Settings {
 				break;
 		}
 
-		wp_safe_redirect(
-			add_query_arg(
-				array(
-					'page' => self::PAGE_SLUG,
-					'tab'  => $this->normalize_tab( $tab ),
-				),
-				admin_url( 'admin.php' )
-			)
-		);
+		$redirect_url = add_query_arg(
+			array(
+				'page' => self::PAGE_SLUG,
+				'tab'  => $this->normalize_tab( $tab ),
+			),
+			admin_url( 'admin.php' )
+		) . $fragment;
+
+		wp_safe_redirect( $redirect_url );
 		exit;
 	}
 
@@ -293,6 +330,7 @@ final class Avinash_Site_Settings {
 		if ( ( 'functions' === $tab && ! current_user_can( 'edit_plugins' ) ) || ( 'scripts' === $tab && ! current_user_can( 'unfiltered_html' ) ) ) {
 			wp_die( esc_html__( 'You do not have permission to edit this code.', 'site-settings-by-avinash' ), '', array( 'response' => 403 ) );
 		}
+
 		$current = $this->get_options();
 		$posted  = isset( $_POST['avinash_site_settings'] ) && is_array( $_POST['avinash_site_settings'] )
 			? wp_unslash( $_POST['avinash_site_settings'] )
@@ -302,11 +340,11 @@ final class Avinash_Site_Settings {
 
 		if ( 'smtp' === $tab ) {
 			$options['smtp_enabled']    = ! empty( $posted['smtp_enabled'] );
-			$options['smtp_host']       = sanitize_text_field( $posted['smtp_host'] ?? $current['smtp_host'] );
+			$options['smtp_host']       = trim( sanitize_text_field( $posted['smtp_host'] ?? $current['smtp_host'] ) );
 			$options['smtp_port']       = min( 65535, max( 1, absint( $posted['smtp_port'] ?? $current['smtp_port'] ) ) );
 			$options['smtp_encryption'] = $this->normalize_encryption( $posted['smtp_encryption'] ?? $current['smtp_encryption'] );
 			$options['smtp_auth']       = true;
-			$options['smtp_username']   = sanitize_text_field( $posted['smtp_username'] ?? $current['smtp_username'] );
+			$options['smtp_username']   = trim( sanitize_text_field( $posted['smtp_username'] ?? $current['smtp_username'] ) );
 			$options['smtp_password']   = '' !== (string) ( $posted['smtp_password'] ?? '' )
 				? (string) $posted['smtp_password']
 				: (string) $current['smtp_password'];
@@ -314,7 +352,7 @@ final class Avinash_Site_Settings {
 				$options['smtp_password'] = '';
 			}
 			$options['smtp_from_email'] = sanitize_email( $posted['smtp_from_email'] ?? $current['smtp_from_email'] );
-			$options['smtp_from_name']  = sanitize_text_field( $posted['smtp_from_name'] ?? $current['smtp_from_name'] );
+			$options['smtp_from_name']  = trim( sanitize_text_field( $posted['smtp_from_name'] ?? $current['smtp_from_name'] ) );
 			$options['smtp_force_from'] = true;
 		}
 
@@ -334,6 +372,7 @@ final class Avinash_Site_Settings {
 					'generation_mode' => isset( $posted['static_generation_mode'] ) ? sanitize_key( $posted['static_generation_mode'] ) : 'on_demand',
 				)
 			);
+			return;
 		}
 
 		update_option( self::OPTION_NAME, $options, false );
@@ -343,12 +382,12 @@ final class Avinash_Site_Settings {
 		$to = isset( $_POST['avinash_test_email'] ) ? sanitize_email( wp_unslash( $_POST['avinash_test_email'] ) ) : '';
 
 		if ( ! is_email( $to ) ) {
-			$this->set_notice( __( 'Enter a valid test email address.', 'site-settings-by-avinash' ), 'error' );
+			$this->set_test_email_notice( __( 'Enter a valid test email address.', 'site-settings-by-avinash' ), 'error', $to );
 			return;
 		}
 
 		if ( ! $this->is_smtp_ready() ) {
-			$this->set_notice( __( 'Enable SMTP and save all configuration fields, including the password, before sending a test email.', 'site-settings-by-avinash' ), 'error' );
+			$this->set_test_email_notice( __( 'Enable SMTP and save all configuration fields, including the password, before sending a test email.', 'site-settings-by-avinash' ), 'error', $to );
 			return;
 		}
 
@@ -359,144 +398,66 @@ final class Avinash_Site_Settings {
 
 		add_action( 'wp_mail_failed', $error_hook );
 
-		$sent = wp_mail(
-			$to,
-			__( 'Site Settings SMTP Test', 'site-settings-by-avinash' ),
-			sprintf(
-				/* translators: %s: Site name. */
-				__( "This test email was sent from %s using Site Settings by Avinash.\n\nIf it reached you, SMTP is configured correctly.", 'site-settings-by-avinash' ),
-				wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES )
-			)
-		);
-
-		remove_action( 'wp_mail_failed', $error_hook );
+		try {
+			$sent = wp_mail(
+				$to,
+				__( 'Site Settings SMTP Test', 'site-settings-by-avinash' ),
+				sprintf(
+					/* translators: %s: Site name. */
+					__( "This test email was sent from %s using Site Settings by Avinash.\n\nIf it reached you, SMTP is configured correctly.", 'site-settings-by-avinash' ),
+					wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES )
+				)
+			);
+		} finally {
+			remove_action( 'wp_mail_failed', $error_hook );
+		}
 
 		if ( $sent ) {
-			$this->set_notice( __( 'Test email sent successfully.', 'site-settings-by-avinash' ), 'success' );
+			$this->set_test_email_notice( __( 'Test email sent successfully.', 'site-settings-by-avinash' ), 'success', $to );
 			return;
 		}
 
 		$message = $mail_error ? $mail_error : __( 'WordPress could not send the test email. Check the SMTP details and password.', 'site-settings-by-avinash' );
-		$this->set_notice( $message, 'error' );
+		$this->set_test_email_notice( $message, 'error', $to );
 	}
 
 	private function delete_post_revisions(): void {
-		$deleted = 0;
-
-		do {
-			$batch_deleted = 0;
-			$revision_ids = get_posts(
-				array(
-					'post_type'      => 'revision',
-					'post_status'    => 'any',
-					'fields'         => 'ids',
-					'posts_per_page' => 200,
-					'no_found_rows'  => true,
-				)
-			);
-
-			foreach ( $revision_ids as $revision_id ) {
-				if ( wp_delete_post_revision( (int) $revision_id ) ) {
-					++$deleted;
-					++$batch_deleted;
-				}
-			}
-		} while ( 200 === count( $revision_ids ) && $batch_deleted > 0 );
-
-		$this->set_notice(
-			sprintf(
-				/* translators: %d: Number of deleted revisions. */
-				_n( '%d post revision deleted.', '%d post revisions deleted.', $deleted, 'site-settings-by-avinash' ),
-				$deleted
-			),
-			'success'
-		);
+		$result = $this->db->delete_post_revisions();
+		$this->set_notice( $result['message'], $result['type'] );
 	}
 
 	private function delete_unapproved_comments(): void {
-		$deleted = 0;
-
-		do {
-			$batch_deleted = 0;
-			$comment_ids = get_comments(
-				array(
-					'status' => 'hold',
-					'fields' => 'ids',
-					'number' => 200,
-				)
-			);
-
-			foreach ( $comment_ids as $comment_id ) {
-				if ( wp_delete_comment( (int) $comment_id, true ) ) {
-					++$deleted;
-					++$batch_deleted;
-				}
-			}
-		} while ( 200 === count( $comment_ids ) && $batch_deleted > 0 );
-
-		$this->set_notice(
-			sprintf(
-				/* translators: %d: Number of deleted comments. */
-				_n( '%d unapproved comment deleted.', '%d unapproved comments deleted.', $deleted, 'site-settings-by-avinash' ),
-				$deleted
-			),
-			'success'
-		);
+		$result = $this->db->delete_unapproved_comments();
+		$this->set_notice( $result['message'], $result['type'] );
 	}
 
 	private function delete_expired_transients(): void {
-		$expired = $this->get_expired_transient_timeout_names();
-
-		foreach ( $expired as $timeout_name ) {
-			$transient_name = str_replace(
-				array( '_transient_timeout_', '_site_transient_timeout_' ),
-				array( '_transient_', '_site_transient_' ),
-				$timeout_name
-			);
-
-			delete_option( $transient_name );
-			delete_option( $timeout_name );
-		}
-
-		$this->set_notice(
-			sprintf(
-				/* translators: %d: Number of expired transients. */
-				_n( '%d expired transient removed.', '%d expired transients removed.', count( $expired ), 'site-settings-by-avinash' ),
-				count( $expired )
-			),
-			'success'
-		);
+		$result = $this->db->delete_expired_transients();
+		$this->set_notice( $result['message'], $result['type'] );
 	}
 
 	private function optimize_database_table(): void {
-		if ( is_multisite() && ! current_user_can( 'manage_network_options' ) ) {
+		if ( ! $this->db->can_manage_shared_tables() ) {
 			wp_die( esc_html__( 'Only network administrators can optimize shared database tables.', 'site-settings-by-avinash' ), '', array( 'response' => 403 ) );
 		}
-		global $wpdb;
 
 		$table_name = isset( $_POST['avinash_table_name'] ) ? sanitize_text_field( wp_unslash( $_POST['avinash_table_name'] ) ) : '';
+		$result     = $this->db->optimize_table( $table_name );
 
-		if ( '' === $table_name || ! $this->database_table_exists( $table_name ) ) {
-			$this->set_notice( __( 'Select a valid database table to optimize.', 'site-settings-by-avinash' ), 'error' );
-			return;
+		$this->set_notice( $result['message'], ! empty( $result['success'] ) ? 'success' : 'error' );
+	}
+
+	private function optimize_all_database_tables(): void {
+		if ( ! $this->db->can_manage_shared_tables() ) {
+			wp_die( esc_html__( 'Only network administrators can optimize shared database tables.', 'site-settings-by-avinash' ), '', array( 'response' => 403 ) );
 		}
 
-		$escaped_table = '`' . str_replace( '`', '``', $table_name ) . '`';
-		$result        = $wpdb->query( "OPTIMIZE TABLE {$escaped_table}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$result = $this->db->optimize_all_tables();
+		$this->set_notice( $result['message'], $result['type'] );
+	}
 
-		if ( false === $result ) {
-			$this->set_notice( __( 'Table optimization failed. Check database permissions.', 'site-settings-by-avinash' ), 'error' );
-			return;
-		}
-
-		$this->set_notice(
-			sprintf(
-				/* translators: %s: Database table name. */
-				__( '%s optimized successfully.', 'site-settings-by-avinash' ),
-				$table_name
-			),
-			'success'
-		);
+	private function get_database_tables(): array {
+		return $this->db->get_database_tables();
 	}
 
 	private function regenerate_static_site(): void {
@@ -543,35 +504,56 @@ final class Avinash_Site_Settings {
 		$this->set_notice( __( 'Static cache rewrite rules rebuilt.', 'site-settings-by-avinash' ), 'success' );
 	}
 
-	public function is_smtp_ready(): bool {
-		$options = $this->get_options();
+	public function is_smtp_ready( ?array $options = null ): bool {
+		$options = null !== $options ? $options : $this->get_options();
 		foreach ( array( 'smtp_host', 'smtp_username', 'smtp_password', 'smtp_from_email', 'smtp_from_name' ) as $field ) {
-			if ( ! is_string( $options[ $field ] ) || '' === trim( $options[ $field ] ) ) {
+			if ( ! isset( $options[ $field ] ) || ! is_string( $options[ $field ] ) || '' === trim( $options[ $field ] ) ) {
 				return false;
 			}
 		}
+
 		return ! empty( $options['smtp_enabled'] )
 			&& false !== filter_var( $options['smtp_port'], FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1, 'max_range' => 65535 ) ) )
 			&& in_array( $options['smtp_encryption'], array( 'tls', 'ssl', 'none' ), true )
 			&& (bool) is_email( $options['smtp_from_email'] );
 	}
 
-	public function configure_phpmailer( $phpmailer ): void {
-		if ( ! $this->is_smtp_ready() ) {
-			return;
-		}
+	/**
+	 * Non-sensitive SMTP metadata for status badges and the dashboard widget.
+	 *
+	 * @return array{encryption:string,port:int}
+	 */
+	public function get_smtp_summary(): array {
 		$options = $this->get_options();
 
-		$phpmailer->isSMTP();
-		$phpmailer->Host       = $options['smtp_host'];
-		$phpmailer->Port       = (int) $options['smtp_port'];
-		$phpmailer->SMTPAuth   = true;
-		$phpmailer->Username   = $options['smtp_username'];
-		$phpmailer->Password   = $options['smtp_password'];
-		$phpmailer->SMTPSecure = 'none' === $options['smtp_encryption'] ? '' : $options['smtp_encryption'];
+		return array(
+			'encryption' => (string) $options['smtp_encryption'],
+			'port'       => (int) $options['smtp_port'],
+		);
+	}
 
-		if ( ! empty( $options['smtp_force_from'] ) && is_email( $options['smtp_from_email'] ) ) {
-			$phpmailer->setFrom( $options['smtp_from_email'], $options['smtp_from_name'], false );
+	public function configure_phpmailer( $phpmailer ): void {
+		$options = $this->get_options();
+		if ( ! $this->is_smtp_ready( $options ) ) {
+			return;
+		}
+
+		$encryption = $this->normalize_encryption( (string) $options['smtp_encryption'] );
+
+		$phpmailer->isSMTP();
+		$phpmailer->Host        = trim( (string) $options['smtp_host'] );
+		$phpmailer->Port        = (int) $options['smtp_port'];
+		$phpmailer->SMTPAuth    = true;
+		$phpmailer->Username    = trim( (string) $options['smtp_username'] );
+		$phpmailer->Password    = (string) $options['smtp_password'];
+		$phpmailer->SMTPSecure  = 'none' === $encryption ? '' : $encryption;
+		$phpmailer->SMTPAutoTLS = 'none' !== $encryption;
+		$phpmailer->Timeout     = self::SMTP_TIMEOUT_SECONDS;
+
+		$from_email = trim( (string) $options['smtp_from_email'] );
+		$from_name  = trim( (string) $options['smtp_from_name'] );
+		if ( ! empty( $options['smtp_force_from'] ) && is_email( $from_email ) ) {
+			$phpmailer->setFrom( $from_email, $from_name, false );
 		}
 	}
 
@@ -600,7 +582,7 @@ final class Avinash_Site_Settings {
 		if ( defined( 'AVINASH_SITE_SETTINGS_DISABLE_CUSTOM_FUNCTIONS' ) && AVINASH_SITE_SETTINGS_DISABLE_CUSTOM_FUNCTIONS ) {
 			return;
 		}
-		$options = $this->get_options();
+		$options  = $this->get_options();
 		$snippets = $options['custom_functions'];
 		$errors   = array();
 
@@ -622,11 +604,11 @@ final class Avinash_Site_Settings {
 		}
 
 		if ( empty( $errors ) ) {
-			delete_transient( 'avinash_site_settings_php_error' );
+			delete_transient( self::PHP_ERROR_TRANSIENT );
 			return;
 		}
 
-		set_transient( 'avinash_site_settings_php_error', implode( ' | ', $errors ), HOUR_IN_SECONDS );
+		set_transient( self::PHP_ERROR_TRANSIENT, implode( ' | ', $errors ), HOUR_IN_SECONDS );
 	}
 
 	public function render_admin_page(): void {
@@ -634,99 +616,212 @@ final class Avinash_Site_Settings {
 			return;
 		}
 
-		$options        = $this->get_options();
-		$active_tab     = $this->normalize_tab( isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : 'smtp' );
-		$notice         = get_transient( self::NOTICE_TRANSIENT );
-		$php_error      = get_transient( 'avinash_site_settings_php_error' );
-		$revision_count = $this->get_revision_count();
-		$comment_count  = 'database' === $active_tab ? $this->get_unapproved_comment_count() : 0;
-		$transients     = 'database' === $active_tab ? $this->get_transient_counts() : array( 'expired' => 0, 'total' => 0 );
-		$db_size        = $this->get_database_size();
-		$db_tables      = 'database' === $active_tab ? $this->get_database_tables() : array();
-		$static_settings = 'static' === $active_tab ? $this->static_site->get_settings() : array();
-		$static_files    = 'static' === $active_tab ? $this->static_site->cache->list_files() : array();
+		$options    = $this->get_options();
+		$active_tab = $this->normalize_tab( isset( $_GET['tab'] ) ? sanitize_key( wp_unslash( $_GET['tab'] ) ) : 'overview' );
+		$notice     = get_transient( self::NOTICE_TRANSIENT );
+		$php_error  = get_transient( self::PHP_ERROR_TRANSIENT );
 
 		if ( false !== $notice ) {
 			delete_transient( self::NOTICE_TRANSIENT );
 		}
 
+		$test_email_notice = null;
+		if ( 'smtp' === $active_tab ) {
+			$raw_test_notice = get_transient( self::TEST_EMAIL_NOTICE_TRANSIENT );
+			if ( is_array( $raw_test_notice ) ) {
+				$test_email_notice = $raw_test_notice;
+				delete_transient( self::TEST_EMAIL_NOTICE_TRANSIENT );
+			}
+		}
+
+		$smtp_ready      = $this->is_smtp_ready( $options );
+		$static_settings = $this->static_site->get_settings();
+		$static_enabled  = ! empty( $static_settings['enabled'] );
+		$enabled_fns     = 0;
+		foreach ( $options['custom_functions'] as $snippet ) {
+			if ( ! empty( $snippet['enabled'] ) && '' !== trim( (string) ( $snippet['code'] ?? '' ) ) ) {
+				++$enabled_fns;
+			}
+		}
+
+		$has_scripts = '' !== trim( $options['header_scripts'] ) || '' !== trim( $options['footer_scripts'] );
+
+		// Fetch database data only on tabs that actually need it.
+		$db_tables     = array();
+		$db_metrics    = null;
+		$comment_count = 0;
+		$transients    = array( 'expired' => 0, 'total' => 0 );
+		$static_files  = array();
+		$static_stats  = array( 'count' => 0, 'size' => 0 );
+		$live_status   = null;
+
+		if ( 'database' === $active_tab ) {
+			$db_tables     = $this->db->get_database_tables();
+			$db_metrics    = $this->db->get_metrics( $db_tables );
+			$comment_count = $this->db->get_unapproved_comment_count();
+			$transients    = $this->db->get_transient_counts();
+		} elseif ( 'overview' === $active_tab ) {
+			$live_status  = $this->checklist->get_status_data();
+			$static_stats = $this->static_site->cache->get_stats();
+		} elseif ( 'static' === $active_tab ) {
+			$static_files = $this->static_site->cache->list_files();
+			$static_stats = $this->static_site->cache->get_stats( $static_files );
+		}
+
+		$can_save = in_array( $active_tab, array( 'smtp', 'scripts', 'functions', 'static' ), true );
+		if ( 'scripts' === $active_tab && ! current_user_can( 'unfiltered_html' ) ) {
+			$can_save = false;
+		}
+		if ( 'functions' === $active_tab && ! current_user_can( 'edit_plugins' ) ) {
+			$can_save = false;
+		}
+
 		$tabs = array(
-			'smtp'      => array( 'label' => __( 'SMTP Config', 'site-settings-by-avinash' ), 'icon' => 'dashicons-email-alt2' ),
-			'scripts'   => array( 'label' => __( 'Header & Footer', 'site-settings-by-avinash' ), 'icon' => 'dashicons-editor-code' ),
-			'functions' => array( 'label' => __( 'Custom Functions', 'site-settings-by-avinash' ), 'icon' => 'dashicons-editor-kitchensink' ),
-			'static'    => array( 'label' => __( 'Static Site', 'site-settings-by-avinash' ), 'icon' => 'dashicons-media-code' ),
-			'database'  => array( 'label' => __( 'DB Optimization', 'site-settings-by-avinash' ), 'icon' => 'dashicons-database' ),
+			'overview'  => array(
+				'label'    => __( 'Overview', 'site-settings-by-avinash' ),
+				'subtitle' => __( 'Launch readiness checklist and live status across all utilities.', 'site-settings-by-avinash' ),
+				'icon'     => 'dashicons-dashboard',
+				'badge'    => '',
+				'status'   => '',
+			),
+			'smtp'      => array(
+				'label'    => __( 'SMTP Config', 'site-settings-by-avinash' ),
+				'subtitle' => __( 'Outgoing mail routing, authentication, and delivery testing.', 'site-settings-by-avinash' ),
+				'icon'     => 'dashicons-email-alt2',
+				'badge'    => '',
+				'status'   => $smtp_ready ? 'ok' : 'warn',
+			),
+			'scripts'   => array(
+				'label'    => __( 'Header & Footer', 'site-settings-by-avinash' ),
+				'subtitle' => __( 'Global analytics tags, pixels, verification meta, and scripts.', 'site-settings-by-avinash' ),
+				'icon'     => 'dashicons-editor-code',
+				'badge'    => '',
+				'status'   => $has_scripts ? 'ok' : '',
+			),
+			'functions' => array(
+				'label'    => __( 'Custom Functions', 'site-settings-by-avinash' ),
+				'subtitle' => __( 'Modular PHP snippets with isolated enable/disable toggles.', 'site-settings-by-avinash' ),
+				'icon'     => 'dashicons-editor-kitchensink',
+				'badge'    => $enabled_fns > 0 ? (string) $enabled_fns : '',
+				'status'   => '',
+			),
+			'static'    => array(
+				'label'    => __( 'Static Site', 'site-settings-by-avinash' ),
+				'subtitle' => __( 'Generate and serve flat HTML directly from cache.', 'site-settings-by-avinash' ),
+				'icon'     => 'dashicons-performance',
+				'badge'    => '',
+				'status'   => $static_enabled ? 'ok' : 'muted',
+			),
+			'database'  => array(
+				'label'    => __( 'DB Optimization', 'site-settings-by-avinash' ),
+				'subtitle' => __( 'Clean bloat, auto-optimize posts & postmeta, and inspect tables.', 'site-settings-by-avinash' ),
+				'icon'     => 'dashicons-database',
+				'badge'    => '',
+				'status'   => ( null !== $db_metrics && empty( $db_metrics['error'] ) && (int) $db_metrics['revision_count'] > Avinash_Live_Checklist::REVISION_THRESHOLD ) ? 'warn' : '',
+			),
 		);
+
+		$current_tab_meta = $tabs[ $active_tab ];
 		?>
 		<div class="avinash-settings-shell">
 			<header class="avinash-topbar">
-				<div>
-					<h1><?php esc_html_e( 'Site Settings', 'site-settings-by-avinash' ); ?></h1>
-					<p><?php esc_html_e( 'By Avinash', 'site-settings-by-avinash' ); ?></p>
+				<div class="avinash-brand">
+					<span class="avinash-brand__mark" aria-hidden="true">
+						<span class="dashicons dashicons-admin-generic"></span>
+					</span>
+					<div>
+						<div class="avinash-brand__title">
+							<h1><?php esc_html_e( 'Site Settings', 'site-settings-by-avinash' ); ?></h1>
+							<span class="avinash-version-pill">v<?php echo esc_html( self::VERSION ); ?></span>
+						</div>
+						<p><?php echo esc_html( $current_tab_meta['subtitle'] ); ?></p>
+					</div>
 				</div>
 				<div class="avinash-topbar__actions">
-					<form method="post">
+					<span class="avinash-unsaved-pill" data-avinash-unsaved hidden>
+						<?php esc_html_e( 'Unsaved changes', 'site-settings-by-avinash' ); ?>
+					</span>
+					<form method="post" data-avinash-confirm="<?php esc_attr_e( 'Restore all settings to defaults? Your saved SMTP password, scripts, and custom functions will be removed.', 'site-settings-by-avinash' ); ?>">
 						<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_NAME ); ?>
 						<input type="hidden" name="avinash_site_settings_action" value="reset">
-						<button class="avinash-button avinash-button--secondary" type="submit"><?php esc_html_e( 'Reset Defaults', 'site-settings-by-avinash' ); ?></button>
+						<button class="avinash-button avinash-button--secondary" type="submit">
+							<span class="dashicons dashicons-image-rotate"></span>
+							<?php esc_html_e( 'Reset Defaults', 'site-settings-by-avinash' ); ?>
+						</button>
 					</form>
-					<?php if ( 'database' !== $active_tab ) : ?>
-						<button class="avinash-button avinash-button--primary" type="submit" form="avinash-settings-form"><?php esc_html_e( 'Save Changes', 'site-settings-by-avinash' ); ?></button>
+					<?php if ( $can_save ) : ?>
+						<button class="avinash-button avinash-button--primary" type="submit" form="avinash-settings-form">
+							<span class="dashicons dashicons-saved"></span>
+							<?php esc_html_e( 'Save Changes', 'site-settings-by-avinash' ); ?>
+						</button>
 					<?php endif; ?>
 				</div>
 			</header>
-
-			<?php if ( is_array( $notice ) ) : ?>
-				<div class="avinash-notice avinash-notice--<?php echo esc_attr( $notice['type'] ); ?>">
-					<?php echo esc_html( $notice['message'] ); ?>
-				</div>
-			<?php endif; ?>
-
-			<?php if ( $php_error ) : ?>
-				<div class="avinash-notice avinash-notice--error">
-					<?php echo esc_html( sprintf( __( 'Custom functions were not loaded: %s', 'site-settings-by-avinash' ), $php_error ) ); ?>
-				</div>
-			<?php endif; ?>
 
 			<div class="avinash-layout">
 				<aside class="avinash-sidebar">
 					<nav aria-label="<?php esc_attr_e( 'Site settings sections', 'site-settings-by-avinash' ); ?>">
 						<?php foreach ( $tabs as $tab => $tab_data ) : ?>
 							<a class="<?php echo esc_attr( $active_tab === $tab ? 'is-active' : '' ); ?>" href="<?php echo esc_url( add_query_arg( array( 'page' => self::PAGE_SLUG, 'tab' => $tab ), admin_url( 'admin.php' ) ) ); ?>">
-								<span class="dashicons <?php echo esc_attr( $tab_data['icon'] ); ?>"></span>
-								<span><?php echo esc_html( $tab_data['label'] ); ?></span>
+								<span class="dashicons <?php echo esc_attr( $tab_data['icon'] ); ?>" aria-hidden="true"></span>
+								<span class="avinash-sidebar__label"><?php echo esc_html( $tab_data['label'] ); ?></span>
+								<?php if ( '' !== $tab_data['badge'] ) : ?>
+									<span class="avinash-nav-pill"><?php echo esc_html( $tab_data['badge'] ); ?></span>
+								<?php elseif ( '' !== $tab_data['status'] ) : ?>
+									<span class="avinash-nav-dot is-<?php echo esc_attr( $tab_data['status'] ); ?>" aria-hidden="true"></span>
+								<?php endif; ?>
 							</a>
 						<?php endforeach; ?>
 					</nav>
+					<div class="avinash-sidebar__footer">
+						<span><?php esc_html_e( 'Site Settings by Avinash', 'site-settings-by-avinash' ); ?></span>
+						<a href="<?php echo esc_url( $this->get_github_repository_url() ); ?>" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
+					</div>
 				</aside>
 
 				<main class="avinash-content">
-					<form id="avinash-settings-form" method="post">
-						<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_NAME ); ?>
-						<input type="hidden" name="avinash_site_settings_action" value="save">
-						<input type="hidden" name="avinash_site_settings_tab" value="<?php echo esc_attr( $active_tab ); ?>">
+					<?php if ( is_array( $notice ) ) : ?>
+						<div class="avinash-notice avinash-notice--<?php echo esc_attr( $notice['type'] ); ?>" role="status">
+							<span class="dashicons <?php echo esc_attr( 'error' === $notice['type'] ? 'dashicons-warning' : 'dashicons-yes-alt' ); ?>" aria-hidden="true"></span>
+							<span><?php echo esc_html( $notice['message'] ); ?></span>
+						</div>
+					<?php endif; ?>
+
+					<?php if ( $php_error ) : ?>
+						<div class="avinash-notice avinash-notice--error" role="alert">
+							<span class="dashicons dashicons-warning" aria-hidden="true"></span>
+							<span><?php echo esc_html( sprintf( __( 'Custom functions error: %s', 'site-settings-by-avinash' ), $php_error ) ); ?></span>
+						</div>
+					<?php endif; ?>
+
+					<?php if ( 'overview' === $active_tab ) : ?>
+						<?php $this->render_overview_tab( $live_status, $options, $static_settings, $static_stats, $enabled_fns ); ?>
+					<?php elseif ( 'database' === $active_tab ) : ?>
+						<?php $this->render_database_tab( $db_metrics, $comment_count, $transients, $db_tables ); ?>
+					<?php else : ?>
+						<form id="avinash-settings-form" method="post" data-avinash-track-dirty>
+							<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_NAME ); ?>
+							<input type="hidden" name="avinash_site_settings_action" value="save">
+							<input type="hidden" name="avinash_site_settings_tab" value="<?php echo esc_attr( $active_tab ); ?>">
+
+							<?php if ( 'smtp' === $active_tab ) : ?>
+								<?php $this->render_smtp_tab( $options, $smtp_ready ); ?>
+							<?php elseif ( 'scripts' === $active_tab ) : ?>
+								<?php $this->render_scripts_tab( $options ); ?>
+							<?php elseif ( 'functions' === $active_tab ) : ?>
+								<?php $this->render_functions_tab( $options ); ?>
+							<?php elseif ( 'static' === $active_tab ) : ?>
+								<?php $this->render_static_site_tab( $static_settings, $static_stats ); ?>
+							<?php endif; ?>
+						</form>
 
 						<?php if ( 'smtp' === $active_tab ) : ?>
-							<?php $this->render_smtp_tab( $options ); ?>
-						<?php elseif ( 'scripts' === $active_tab ) : ?>
-							<?php $this->render_scripts_tab( $options ); ?>
-						<?php elseif ( 'functions' === $active_tab ) : ?>
-							<?php $this->render_functions_tab( $options ); ?>
-						<?php elseif ( 'static' === $active_tab ) : ?>
-							<?php $this->render_static_site_tab( $static_settings ); ?>
+							<?php $this->render_test_email_panel( $test_email_notice ); ?>
 						<?php endif; ?>
-					</form>
 
-					<?php if ( 'smtp' === $active_tab ) : ?>
-						<?php $this->render_test_email_panel(); ?>
-					<?php endif; ?>
-
-					<?php if ( 'database' === $active_tab ) : ?>
-						<?php $this->render_database_tab( $revision_count, $comment_count, $transients, $db_size, $db_tables ); ?>
-					<?php endif; ?>
-
-					<?php if ( 'static' === $active_tab ) : ?>
-						<?php $this->render_static_site_actions( $static_files ); ?>
+						<?php if ( 'static' === $active_tab ) : ?>
+							<?php $this->render_static_site_actions( $static_files ); ?>
+						<?php endif; ?>
 					<?php endif; ?>
 				</main>
 			</div>
@@ -734,12 +829,157 @@ final class Avinash_Site_Settings {
 		<?php
 	}
 
-	private function render_smtp_tab( array $options ): void {
+	private function render_overview_tab( array $live_status, array $options, array $static_settings, array $static_stats, int $enabled_fns ): void {
+		$header_set = '' !== trim( $options['header_scripts'] );
+		$footer_set = '' !== trim( $options['footer_scripts'] );
+		$total_fns  = count( $options['custom_functions'] );
+		$static_on  = ! empty( $static_settings['enabled'] );
+		?>
+		<div class="avinash-stack">
+			<section class="avinash-panel avinash-panel--flush">
+				<div class="avinash-panel__header">
+					<div>
+						<h2><?php esc_html_e( 'Move to Live Checklist', 'site-settings-by-avinash' ); ?></h2>
+						<p><?php esc_html_e( 'Automatically shown on your WordPress Dashboard for administrators.', 'site-settings-by-avinash' ); ?></p>
+					</div>
+					<a class="avinash-button avinash-button--secondary avinash-button--sm" href="<?php echo esc_url( admin_url( 'index.php' ) ); ?>">
+						<span class="dashicons dashicons-external"></span>
+						<?php esc_html_e( 'View Dashboard', 'site-settings-by-avinash' ); ?>
+					</a>
+				</div>
+				<div class="avinash-panel__pad">
+					<?php $this->checklist->render_widget( true, $live_status ); ?>
+				</div>
+			</section>
+
+			<section class="avinash-overview-grid" aria-label="<?php esc_attr_e( 'Plugin modules', 'site-settings-by-avinash' ); ?>">
+				<a class="avinash-module-card" href="<?php echo esc_url( add_query_arg( array( 'page' => self::PAGE_SLUG, 'tab' => 'smtp' ), admin_url( 'admin.php' ) ) ); ?>">
+					<div class="avinash-module-card__top">
+						<span class="avinash-module-icon is-blue"><span class="dashicons dashicons-email-alt2"></span></span>
+						<span class="avinash-status-badge <?php echo esc_attr( $live_status['smtp_ready'] ? 'is-ok' : 'is-warn' ); ?>">
+							<?php echo esc_html( $live_status['smtp_ready'] ? __( 'Active', 'site-settings-by-avinash' ) : __( 'Inactive', 'site-settings-by-avinash' ) ); ?>
+						</span>
+					</div>
+					<h3><?php esc_html_e( 'SMTP Config', 'site-settings-by-avinash' ); ?></h3>
+					<p><?php esc_html_e( 'Route WordPress & form emails through authenticated SMTP with forced sender details.', 'site-settings-by-avinash' ); ?></p>
+					<span class="avinash-module-card__cta"><?php esc_html_e( 'Configure SMTP', 'site-settings-by-avinash' ); ?> &rarr;</span>
+				</a>
+
+				<a class="avinash-module-card" href="<?php echo esc_url( add_query_arg( array( 'page' => self::PAGE_SLUG, 'tab' => 'scripts' ), admin_url( 'admin.php' ) ) ); ?>">
+					<div class="avinash-module-card__top">
+						<span class="avinash-module-icon is-indigo"><span class="dashicons dashicons-editor-code"></span></span>
+						<span class="avinash-status-badge <?php echo esc_attr( ( $header_set || $footer_set ) ? 'is-ok' : 'is-muted' ); ?>">
+							<?php echo esc_html( ( $header_set || $footer_set ) ? __( 'Configured', 'site-settings-by-avinash' ) : __( 'Empty', 'site-settings-by-avinash' ) ); ?>
+						</span>
+					</div>
+					<h3><?php esc_html_e( 'Header & Footer Scripts', 'site-settings-by-avinash' ); ?></h3>
+					<p>
+						<?php
+						echo esc_html(
+							sprintf(
+								/* translators: 1: Header state, 2: Footer state. */
+								__( 'Header: %1$s · Footer: %2$s', 'site-settings-by-avinash' ),
+								$header_set ? __( 'Active', 'site-settings-by-avinash' ) : __( 'Empty', 'site-settings-by-avinash' ),
+								$footer_set ? __( 'Active', 'site-settings-by-avinash' ) : __( 'Empty', 'site-settings-by-avinash' )
+							)
+						);
+						?>
+					</p>
+					<span class="avinash-module-card__cta"><?php esc_html_e( 'Edit Scripts', 'site-settings-by-avinash' ); ?> &rarr;</span>
+				</a>
+
+				<a class="avinash-module-card" href="<?php echo esc_url( add_query_arg( array( 'page' => self::PAGE_SLUG, 'tab' => 'functions' ), admin_url( 'admin.php' ) ) ); ?>">
+					<div class="avinash-module-card__top">
+						<span class="avinash-module-icon is-slate"><span class="dashicons dashicons-editor-kitchensink"></span></span>
+						<span class="avinash-status-badge <?php echo esc_attr( $enabled_fns > 0 ? 'is-ok' : 'is-muted' ); ?>">
+							<?php
+							echo esc_html(
+								sprintf(
+									/* translators: %d: Active snippet count. */
+									__( '%d Active', 'site-settings-by-avinash' ),
+									$enabled_fns
+								)
+							);
+							?>
+						</span>
+					</div>
+					<h3><?php esc_html_e( 'Custom Functions', 'site-settings-by-avinash' ); ?></h3>
+					<p>
+						<?php
+						echo esc_html(
+							sprintf(
+								/* translators: %d: Total snippet count. */
+								_n( '%d PHP snippet saved with individual toggle controls.', '%d PHP snippets saved with individual toggle controls.', $total_fns, 'site-settings-by-avinash' ),
+								$total_fns
+							)
+						);
+						?>
+					</p>
+					<span class="avinash-module-card__cta"><?php esc_html_e( 'Manage Snippets', 'site-settings-by-avinash' ); ?> &rarr;</span>
+				</a>
+
+				<a class="avinash-module-card" href="<?php echo esc_url( add_query_arg( array( 'page' => self::PAGE_SLUG, 'tab' => 'static' ), admin_url( 'admin.php' ) ) ); ?>">
+					<div class="avinash-module-card__top">
+						<span class="avinash-module-icon is-emerald"><span class="dashicons dashicons-performance"></span></span>
+						<span class="avinash-status-badge <?php echo esc_attr( $static_on ? 'is-ok' : 'is-muted' ); ?>">
+							<?php echo esc_html( $static_on ? __( 'Enabled', 'site-settings-by-avinash' ) : __( 'Disabled', 'site-settings-by-avinash' ) ); ?>
+						</span>
+					</div>
+					<h3><?php esc_html_e( 'Static Site Cache', 'site-settings-by-avinash' ); ?></h3>
+					<p>
+						<?php
+						echo esc_html(
+							sprintf(
+								/* translators: 1: Cached file count, 2: Cache size. */
+								__( '%1$d cached page(s) · %2$s on disk.', 'site-settings-by-avinash' ),
+								(int) $static_stats['count'],
+								size_format( (int) $static_stats['size'], 1 )
+							)
+						);
+						?>
+					</p>
+					<span class="avinash-module-card__cta"><?php esc_html_e( 'Manage Cache', 'site-settings-by-avinash' ); ?> &rarr;</span>
+				</a>
+
+				<a class="avinash-module-card" href="<?php echo esc_url( add_query_arg( array( 'page' => self::PAGE_SLUG, 'tab' => 'database' ), admin_url( 'admin.php' ) ) ); ?>">
+					<div class="avinash-module-card__top">
+						<span class="avinash-module-icon is-amber"><span class="dashicons dashicons-database"></span></span>
+						<span class="avinash-status-badge <?php echo esc_attr( $live_status['db_optimized'] ? 'is-ok' : 'is-warn' ); ?>">
+							<?php echo esc_html( $live_status['db_optimized'] ? __( 'Optimized', 'site-settings-by-avinash' ) : __( 'Needs Cleanup', 'site-settings-by-avinash' ) ); ?>
+						</span>
+					</div>
+					<h3><?php esc_html_e( 'DB Optimization', 'site-settings-by-avinash' ); ?></h3>
+					<p>
+						<?php
+						echo esc_html(
+							sprintf(
+								/* translators: 1: Database size, 2: Revisions count. */
+								__( '%1$s total · %2$s revision(s). Auto-optimizes posts & postmeta.', 'site-settings-by-avinash' ),
+								(string) $live_status['db_size'],
+								null === $live_status['revision_count'] ? __( 'N/A', 'site-settings-by-avinash' ) : number_format_i18n( (int) $live_status['revision_count'] )
+							)
+						);
+						?>
+					</p>
+					<span class="avinash-module-card__cta"><?php esc_html_e( 'Optimize Database', 'site-settings-by-avinash' ); ?> &rarr;</span>
+				</a>
+			</section>
+		</div>
+		<?php
+	}
+
+	private function render_smtp_tab( array $options, bool $smtp_ready ): void {
 		?>
 		<section class="avinash-panel">
 			<div class="avinash-panel__header">
 				<div>
-					<h2><?php esc_html_e( 'SMTP Configuration', 'site-settings-by-avinash' ); ?></h2>
+					<div class="avinash-title-with-badge">
+						<h2><?php esc_html_e( 'SMTP Configuration', 'site-settings-by-avinash' ); ?></h2>
+						<span class="avinash-status-badge <?php echo esc_attr( $smtp_ready ? 'is-ok' : 'is-warn' ); ?>">
+							<span class="avinash-status-dot" aria-hidden="true"></span>
+							<?php echo esc_html( $smtp_ready ? __( 'Active', 'site-settings-by-avinash' ) : __( 'Inactive', 'site-settings-by-avinash' ) ); ?>
+						</span>
+					</div>
 					<p><?php esc_html_e( 'Configure outgoing WordPress and form emails with forced sender details.', 'site-settings-by-avinash' ); ?></p>
 				</div>
 				<label class="avinash-switch">
@@ -755,13 +995,13 @@ final class Avinash_Site_Settings {
 						<label for="avinash-smtp-host"><?php esc_html_e( 'SMTP Host', 'site-settings-by-avinash' ); ?></label>
 						<p><?php esc_html_e( 'Pre-filled from your site domain as mail.domainname.tld.', 'site-settings-by-avinash' ); ?></p>
 					</div>
-					<input id="avinash-smtp-host" name="avinash_site_settings[smtp_host]" type="text" value="<?php echo esc_attr( $options['smtp_host'] ); ?>" required>
+					<input id="avinash-smtp-host" name="avinash_site_settings[smtp_host]" type="text" value="<?php echo esc_attr( $options['smtp_host'] ); ?>" placeholder="smtp.example.com" required>
 				</div>
 
 				<div class="avinash-field-row">
 					<div>
 						<label><?php esc_html_e( 'Encryption', 'site-settings-by-avinash' ); ?></label>
-						<p><?php esc_html_e( 'TLS is selected by default for port 587.', 'site-settings-by-avinash' ); ?></p>
+						<p><?php esc_html_e( 'TLS (587) is recommended. Selecting None disables automatic STARTTLS.', 'site-settings-by-avinash' ); ?></p>
 					</div>
 					<div class="avinash-radio-group">
 						<label><input type="radio" name="avinash_site_settings[smtp_encryption]" value="tls" <?php checked( $options['smtp_encryption'], 'tls' ); ?>> <?php esc_html_e( 'TLS', 'site-settings-by-avinash' ); ?></label>
@@ -773,7 +1013,7 @@ final class Avinash_Site_Settings {
 				<div class="avinash-field-row">
 					<div>
 						<label for="avinash-smtp-port"><?php esc_html_e( 'Port', 'site-settings-by-avinash' ); ?></label>
-						<p><?php esc_html_e( 'Use 587 for TLS, 465 for SSL, or your provider value.', 'site-settings-by-avinash' ); ?></p>
+						<p><?php esc_html_e( 'Use 587 for TLS, 465 for SSL, or your provider value (1–65535).', 'site-settings-by-avinash' ); ?></p>
 					</div>
 					<input id="avinash-smtp-port" class="avinash-input--short" name="avinash_site_settings[smtp_port]" type="number" min="1" max="65535" value="<?php echo esc_attr( $options['smtp_port'] ); ?>" required>
 				</div>
@@ -781,9 +1021,9 @@ final class Avinash_Site_Settings {
 				<div class="avinash-field-row">
 					<div>
 						<label for="avinash-smtp-username"><?php esc_html_e( 'Email / Username', 'site-settings-by-avinash' ); ?></label>
-						<p><?php esc_html_e( 'Pre-filled as noreply@domainname.tld.', 'site-settings-by-avinash' ); ?></p>
+						<p><?php esc_html_e( 'Pre-filled as noreply@domainname.tld. Provider usernames like apikey are supported.', 'site-settings-by-avinash' ); ?></p>
 					</div>
-					<input id="avinash-smtp-username" name="avinash_site_settings[smtp_username]" type="text" value="<?php echo esc_attr( $options['smtp_username'] ); ?>" required>
+					<input id="avinash-smtp-username" name="avinash_site_settings[smtp_username]" type="text" value="<?php echo esc_attr( $options['smtp_username'] ); ?>" autocomplete="username" required>
 				</div>
 
 				<div class="avinash-field-row">
@@ -791,9 +1031,17 @@ final class Avinash_Site_Settings {
 						<label for="avinash-smtp-password"><?php esc_html_e( 'Password', 'site-settings-by-avinash' ); ?></label>
 						<p><?php esc_html_e( 'Leave blank to keep the saved password.', 'site-settings-by-avinash' ); ?></p>
 					</div>
-					<div>
-						<input id="avinash-smtp-password" name="avinash_site_settings[smtp_password]" type="password" value="" autocomplete="new-password" placeholder="<?php echo esc_attr( $options['smtp_password'] ? __( 'Saved password will be kept', 'site-settings-by-avinash' ) : __( 'Enter mailbox password', 'site-settings-by-avinash' ) ); ?>">
-						<p><label><input type="checkbox" name="avinash_site_settings[smtp_clear_password]" value="1"> <?php esc_html_e( 'Remove saved password', 'site-settings-by-avinash' ); ?></label></p>
+					<div class="avinash-password-field">
+						<div class="avinash-input-with-button">
+							<input id="avinash-smtp-password" name="avinash_site_settings[smtp_password]" type="password" value="" autocomplete="new-password" placeholder="<?php echo esc_attr( $options['smtp_password'] ? __( 'Saved password will be kept', 'site-settings-by-avinash' ) : __( 'Enter mailbox password or API key', 'site-settings-by-avinash' ) ); ?>">
+							<button class="avinash-input-toggle" type="button" data-avinash-toggle-password="avinash-smtp-password" aria-label="<?php esc_attr_e( 'Toggle password visibility', 'site-settings-by-avinash' ); ?>">
+								<span class="dashicons dashicons-visibility" aria-hidden="true"></span>
+							</button>
+						</div>
+						<label class="avinash-inline-check">
+							<input type="checkbox" name="avinash_site_settings[smtp_clear_password]" value="1">
+							<span><?php esc_html_e( 'Remove saved password', 'site-settings-by-avinash' ); ?></span>
+						</label>
 					</div>
 				</div>
 
@@ -814,30 +1062,84 @@ final class Avinash_Site_Settings {
 				</div>
 
 				<div class="avinash-locked-row">
-					<span class="dashicons dashicons-lock"></span>
-					<strong><?php esc_html_e( 'Authentication enabled', 'site-settings-by-avinash' ); ?></strong>
-					<span><?php esc_html_e( 'Sender email is forced on every message.', 'site-settings-by-avinash' ); ?></span>
+					<span class="dashicons dashicons-lock" aria-hidden="true"></span>
+					<strong><?php esc_html_e( 'Authentication & timeout hardened', 'site-settings-by-avinash' ); ?></strong>
+					<span>
+						<?php
+						echo esc_html(
+							sprintf(
+								/* translators: %d: SMTP timeout in seconds. */
+								__( 'SMTPAuth and forced sender are always active with a %ds connection timeout.', 'site-settings-by-avinash' ),
+								self::SMTP_TIMEOUT_SECONDS
+							)
+						);
+						?>
+					</span>
 				</div>
 			</div>
 		</section>
 		<?php
 	}
 
-	private function render_test_email_panel(): void {
+	private function render_test_email_panel( ?array $test_email_notice = null ): void {
+		$default_email = '';
+		if ( is_array( $test_email_notice ) && ! empty( $test_email_notice['recipient'] ) ) {
+			$default_email = (string) $test_email_notice['recipient'];
+		} else {
+			$admin_email   = get_option( 'admin_email', '' );
+			$default_email = is_string( $admin_email ) ? $admin_email : '';
+		}
 		?>
-		<section class="avinash-panel avinash-panel--compact">
+		<section class="avinash-panel avinash-panel--compact" id="avinash-test-email-section">
 			<div class="avinash-panel__header">
 				<div>
-					<h2><?php esc_html_e( 'Test Email', 'site-settings-by-avinash' ); ?></h2>
-					<p><?php esc_html_e( 'Send a live test after saving your SMTP password.', 'site-settings-by-avinash' ); ?></p>
+					<h2><?php esc_html_e( 'Send Test Email', 'site-settings-by-avinash' ); ?></h2>
+					<p><?php esc_html_e( 'Verify your live SMTP connection after saving your configuration.', 'site-settings-by-avinash' ); ?></p>
 				</div>
 			</div>
-			<div class="avinash-test-row">
-				<input form="avinash-test-email-form" name="avinash_test_email" type="email" placeholder="<?php esc_attr_e( 'recipient@example.com', 'site-settings-by-avinash' ); ?>" required>
-				<button form="avinash-test-email-form" class="avinash-link-button" type="submit">
-					<span class="dashicons dashicons-email-alt"></span>
-					<?php esc_html_e( 'Send Test Email', 'site-settings-by-avinash' ); ?>
-				</button>
+			<div class="avinash-test-body">
+				<div class="avinash-test-row">
+					<input form="avinash-test-email-form" name="avinash_test_email" type="email" value="<?php echo esc_attr( $default_email ); ?>" placeholder="<?php esc_attr_e( 'recipient@example.com', 'site-settings-by-avinash' ); ?>" required>
+					<button form="avinash-test-email-form" class="avinash-button avinash-button--primary" type="submit">
+						<span class="dashicons dashicons-email-alt" aria-hidden="true"></span>
+						<?php esc_html_e( 'Send Test Email', 'site-settings-by-avinash' ); ?>
+					</button>
+				</div>
+
+				<?php if ( is_array( $test_email_notice ) ) : ?>
+					<?php
+					$is_success = 'success' === ( $test_email_notice['type'] ?? '' );
+					$recipient  = isset( $test_email_notice['recipient'] ) ? (string) $test_email_notice['recipient'] : '';
+					$timestamp  = isset( $test_email_notice['timestamp'] ) ? (int) $test_email_notice['timestamp'] : 0;
+					?>
+					<div id="avinash-test-email-result" class="avinash-test-result avinash-test-result--<?php echo esc_attr( $is_success ? 'success' : 'error' ); ?>" role="status" aria-live="polite">
+						<span class="dashicons <?php echo esc_attr( $is_success ? 'dashicons-yes-alt' : 'dashicons-dismiss' ); ?>" aria-hidden="true"></span>
+						<div class="avinash-test-result__content">
+							<strong><?php echo esc_html( (string) ( $test_email_notice['message'] ?? '' ) ); ?></strong>
+							<?php if ( '' !== $recipient || $timestamp > 0 ) : ?>
+								<p>
+									<?php if ( '' !== $recipient ) : ?>
+										<?php
+										echo esc_html(
+											sprintf(
+												/* translators: %s: Recipient email address. */
+												__( 'Recipient: %s', 'site-settings-by-avinash' ),
+												$recipient
+											)
+										);
+										?>
+									<?php endif; ?>
+									<?php if ( '' !== $recipient && $timestamp > 0 ) : ?>
+										&nbsp;&middot;&nbsp;
+									<?php endif; ?>
+									<?php if ( $timestamp > 0 ) : ?>
+										<?php echo esc_html( gmdate( 'H:i:s \U\T\C', $timestamp ) ); ?>
+									<?php endif; ?>
+								</p>
+							<?php endif; ?>
+						</div>
+					</div>
+				<?php endif; ?>
 			</div>
 		</section>
 
@@ -851,25 +1153,41 @@ final class Avinash_Site_Settings {
 
 	private function render_scripts_tab( array $options ): void {
 		if ( ! current_user_can( 'unfiltered_html' ) ) {
-			echo '<p>' . esc_html__( 'You do not have permission to edit scripts.', 'site-settings-by-avinash' ) . '</p>';
+			echo '<section class="avinash-panel"><div class="avinash-empty-state">' . esc_html__( 'You do not have permission to edit scripts.', 'site-settings-by-avinash' ) . '</div></section>';
 			return;
 		}
+		$header_active = '' !== trim( $options['header_scripts'] );
+		$footer_active = '' !== trim( $options['footer_scripts'] );
 		?>
 		<section class="avinash-panel">
 			<div class="avinash-panel__header">
 				<div>
 					<h2><?php esc_html_e( 'Header & Footer Scripts', 'site-settings-by-avinash' ); ?></h2>
-					<p><?php esc_html_e( 'Inject analytics tags, pixels, widgets, and custom JavaScript globally.', 'site-settings-by-avinash' ); ?></p>
+					<p><?php esc_html_e( 'Inject analytics tags, pixels, verification tags, and custom JavaScript globally.', 'site-settings-by-avinash' ); ?></p>
 				</div>
 			</div>
 			<div class="avinash-panel__body avinash-code-fields">
-				<label for="avinash-header-scripts"><?php esc_html_e( 'Header Scripts', 'site-settings-by-avinash' ); ?></label>
-				<textarea id="avinash-header-scripts" name="avinash_site_settings[header_scripts]" rows="8" spellcheck="false" placeholder="&lt;!-- Google Analytics, Meta Pixel, verification tags --&gt;"><?php echo esc_textarea( $options['header_scripts'] ); ?></textarea>
-				<p><?php esc_html_e( 'Printed before the closing head tag.', 'site-settings-by-avinash' ); ?></p>
+				<div class="avinash-code-group">
+					<div class="avinash-code-group__head">
+						<label for="avinash-header-scripts"><?php esc_html_e( 'Header Scripts', 'site-settings-by-avinash' ); ?></label>
+						<span class="avinash-status-badge <?php echo esc_attr( $header_active ? 'is-ok' : 'is-muted' ); ?>">
+							<?php echo esc_html( $header_active ? __( 'Active', 'site-settings-by-avinash' ) : __( 'Empty', 'site-settings-by-avinash' ) ); ?>
+						</span>
+					</div>
+					<textarea id="avinash-header-scripts" name="avinash_site_settings[header_scripts]" rows="9" spellcheck="false" data-avinash-code-editor placeholder="&lt;!-- Google Analytics, Meta Pixel, verification tags --&gt;"><?php echo esc_textarea( $options['header_scripts'] ); ?></textarea>
+					<p><?php esc_html_e( 'Printed just before the closing </head> tag (wp_head priority 99). Press Tab to indent.', 'site-settings-by-avinash' ); ?></p>
+				</div>
 
-				<label for="avinash-footer-scripts"><?php esc_html_e( 'Footer Scripts', 'site-settings-by-avinash' ); ?></label>
-				<textarea id="avinash-footer-scripts" name="avinash_site_settings[footer_scripts]" rows="8" spellcheck="false" placeholder="&lt;!-- Chat widgets, custom JS, tracking events --&gt;"><?php echo esc_textarea( $options['footer_scripts'] ); ?></textarea>
-				<p><?php esc_html_e( 'Printed before the closing body tag.', 'site-settings-by-avinash' ); ?></p>
+				<div class="avinash-code-group">
+					<div class="avinash-code-group__head">
+						<label for="avinash-footer-scripts"><?php esc_html_e( 'Footer Scripts', 'site-settings-by-avinash' ); ?></label>
+						<span class="avinash-status-badge <?php echo esc_attr( $footer_active ? 'is-ok' : 'is-muted' ); ?>">
+							<?php echo esc_html( $footer_active ? __( 'Active', 'site-settings-by-avinash' ) : __( 'Empty', 'site-settings-by-avinash' ) ); ?>
+						</span>
+					</div>
+					<textarea id="avinash-footer-scripts" name="avinash_site_settings[footer_scripts]" rows="9" spellcheck="false" data-avinash-code-editor placeholder="&lt;!-- Chat widgets, custom JS, tracking events --&gt;"><?php echo esc_textarea( $options['footer_scripts'] ); ?></textarea>
+					<p><?php esc_html_e( 'Printed just before the closing </body> tag (wp_footer priority 99). Press Tab to indent.', 'site-settings-by-avinash' ); ?></p>
+				</div>
 			</div>
 		</section>
 		<?php
@@ -877,7 +1195,7 @@ final class Avinash_Site_Settings {
 
 	private function render_functions_tab( array $options ): void {
 		if ( ! current_user_can( 'edit_plugins' ) ) {
-			echo '<p>' . esc_html__( 'Code editing is disabled for your account or by WordPress configuration.', 'site-settings-by-avinash' ) . '</p>';
+			echo '<section class="avinash-panel"><div class="avinash-empty-state">' . esc_html__( 'Code editing is disabled for your account or by WordPress configuration.', 'site-settings-by-avinash' ) . '</div></section>';
 			return;
 		}
 		$snippets = $options['custom_functions'];
@@ -900,6 +1218,12 @@ final class Avinash_Site_Settings {
 					<span class="dashicons dashicons-plus-alt2"></span>
 					<?php esc_html_e( 'Add Function', 'site-settings-by-avinash' ); ?>
 				</button>
+			</div>
+
+			<div class="avinash-locked-row avinash-locked-row--inset">
+				<span class="dashicons dashicons-shield-alt" aria-hidden="true"></span>
+				<strong><?php esc_html_e( 'Emergency recovery:', 'site-settings-by-avinash' ); ?></strong>
+				<span><?php esc_html_e( "Add define( 'AVINASH_SITE_SETTINGS_DISABLE_CUSTOM_FUNCTIONS', true ); to wp-config.php if a snippet prevents wp-admin from loading.", 'site-settings-by-avinash' ); ?></span>
 			</div>
 
 			<div class="avinash-functions-list" data-avinash-functions-list>
@@ -932,8 +1256,8 @@ final class Avinash_Site_Settings {
 		<article class="avinash-function-item" data-avinash-function-item>
 			<div class="avinash-function-item__header">
 				<div class="avinash-function-title">
-					<label for="<?php echo esc_attr( $title_id ); ?>"><?php esc_html_e( 'Title', 'site-settings-by-avinash' ); ?></label>
-					<input id="<?php echo esc_attr( $title_id ); ?>" name="<?php echo esc_attr( $field_prefix ); ?>[title]" type="text" value="<?php echo esc_attr( $snippet['title'] ); ?>" placeholder="<?php esc_attr_e( 'Function title', 'site-settings-by-avinash' ); ?>">
+					<label for="<?php echo esc_attr( $title_id ); ?>"><?php esc_html_e( 'Snippet Title', 'site-settings-by-avinash' ); ?></label>
+					<input id="<?php echo esc_attr( $title_id ); ?>" name="<?php echo esc_attr( $field_prefix ); ?>[title]" type="text" value="<?php echo esc_attr( $snippet['title'] ); ?>" placeholder="<?php esc_attr_e( 'e.g. Disable XML-RPC or Add custom image size', 'site-settings-by-avinash' ); ?>">
 				</div>
 				<div class="avinash-function-actions">
 					<label class="avinash-switch">
@@ -946,12 +1270,16 @@ final class Avinash_Site_Settings {
 					</button>
 				</div>
 			</div>
-			<textarea id="<?php echo esc_attr( $code_id ); ?>" name="<?php echo esc_attr( $field_prefix ); ?>[code]" rows="10" spellcheck="false" placeholder="<?php esc_attr_e( "Opening <?php tags are optional.\n\nadd_action('wp_head', function () {\n    echo '<!-- Site configured by Site Settings -->';\n});", 'site-settings-by-avinash' ); ?>"><?php echo esc_textarea( $snippet['code'] ); ?></textarea>
+			<div class="avinash-editor__bar">
+				<div class="avinash-editor__lights" aria-hidden="true"><span></span><span></span><span></span></div>
+				<span><?php esc_html_e( 'PHP · Opening <?php tag optional', 'site-settings-by-avinash' ); ?></span>
+			</div>
+			<textarea id="<?php echo esc_attr( $code_id ); ?>" name="<?php echo esc_attr( $field_prefix ); ?>[code]" rows="10" spellcheck="false" data-avinash-code-editor placeholder="<?php esc_attr_e( "add_action('wp_head', function () {\n    echo '<!-- Site configured by Site Settings -->';\n});", 'site-settings-by-avinash' ); ?>"><?php echo esc_textarea( $snippet['code'] ); ?></textarea>
 		</article>
 		<?php
 	}
 
-	private function render_static_site_tab( array $settings ): void {
+	private function render_static_site_tab( array $settings, array $stats ): void {
 		$settings = wp_parse_args(
 			$settings,
 			array(
@@ -959,15 +1287,39 @@ final class Avinash_Site_Settings {
 				'generation_mode' => 'on_demand',
 			)
 		);
+		$enabled = ! empty( $settings['enabled'] );
 		?>
+		<div class="avinash-kpi-grid">
+			<div class="avinash-kpi-card">
+				<span class="avinash-kpi-card__label"><?php esc_html_e( 'Cache Status', 'site-settings-by-avinash' ); ?></span>
+				<strong class="avinash-kpi-card__value <?php echo esc_attr( $enabled ? 'is-ok' : 'is-muted' ); ?>">
+					<?php echo esc_html( $enabled ? __( 'Enabled', 'site-settings-by-avinash' ) : __( 'Disabled', 'site-settings-by-avinash' ) ); ?>
+				</strong>
+			</div>
+			<div class="avinash-kpi-card">
+				<span class="avinash-kpi-card__label"><?php esc_html_e( 'Generation Mode', 'site-settings-by-avinash' ); ?></span>
+				<strong class="avinash-kpi-card__value">
+					<?php echo esc_html( 'prebuild' === $settings['generation_mode'] ? __( 'Prebuild', 'site-settings-by-avinash' ) : __( 'On-Demand', 'site-settings-by-avinash' ) ); ?>
+				</strong>
+			</div>
+			<div class="avinash-kpi-card">
+				<span class="avinash-kpi-card__label"><?php esc_html_e( 'Cached Pages', 'site-settings-by-avinash' ); ?></span>
+				<strong class="avinash-kpi-card__value"><?php echo esc_html( number_format_i18n( (int) $stats['count'] ) ); ?></strong>
+			</div>
+			<div class="avinash-kpi-card">
+				<span class="avinash-kpi-card__label"><?php esc_html_e( 'Cache Size', 'site-settings-by-avinash' ); ?></span>
+				<strong class="avinash-kpi-card__value"><?php echo esc_html( size_format( (int) $stats['size'], 1 ) ); ?></strong>
+			</div>
+		</div>
+
 		<section class="avinash-panel">
 			<div class="avinash-panel__header">
 				<div>
-					<h2><?php esc_html_e( 'Static Site Generator', 'site-settings-by-avinash' ); ?></h2>
-					<p><?php esc_html_e( 'Serve generated HTML directly from LiteSpeed/Apache while WordPress still handles admin, REST, logged-in visits, and Elementor form submissions.', 'site-settings-by-avinash' ); ?></p>
+					<h2><?php esc_html_e( 'Static Site Cache', 'site-settings-by-avinash' ); ?></h2>
+					<p><?php esc_html_e( 'Serve generated HTML directly from LiteSpeed/Apache while WordPress handles admin, REST, logged-in visits, and Elementor forms.', 'site-settings-by-avinash' ); ?></p>
 				</div>
 				<label class="avinash-switch">
-					<input type="checkbox" name="avinash_site_settings[static_enabled]" value="1" <?php checked( ! empty( $settings['enabled'] ) ); ?>>
+					<input type="checkbox" name="avinash_site_settings[static_enabled]" value="1" <?php checked( $enabled ); ?>>
 					<span></span>
 					<strong><?php esc_html_e( 'Enabled', 'site-settings-by-avinash' ); ?></strong>
 				</label>
@@ -977,7 +1329,7 @@ final class Avinash_Site_Settings {
 				<div class="avinash-field-row">
 					<div>
 						<label><?php esc_html_e( 'Generation Mode', 'site-settings-by-avinash' ); ?></label>
-						<p><?php esc_html_e( 'Use on-demand for simple personal sites, or prebuild when you want every page regenerated manually after edits.', 'site-settings-by-avinash' ); ?></p>
+						<p><?php esc_html_e( 'Use on-demand for simple sites, or prebuild when you prefer regenerating all pages explicitly after edits.', 'site-settings-by-avinash' ); ?></p>
 					</div>
 					<div class="avinash-radio-group avinash-radio-group--stacked">
 						<label><input type="radio" name="avinash_site_settings[static_generation_mode]" value="on_demand" <?php checked( $settings['generation_mode'], 'on_demand' ); ?>> <?php esc_html_e( 'Generate on first uncached visit', 'site-settings-by-avinash' ); ?></label>
@@ -986,9 +1338,9 @@ final class Avinash_Site_Settings {
 				</div>
 
 				<div class="avinash-locked-row">
-					<span class="dashicons dashicons-shield-alt"></span>
-					<strong><?php esc_html_e( 'Static bypasses are always active', 'site-settings-by-avinash' ); ?></strong>
-					<span><?php esc_html_e( 'POST requests, wp-admin, wp-json, search, feeds, previews, query strings, and logged-in users are served by WordPress.', 'site-settings-by-avinash' ); ?></span>
+					<span class="dashicons dashicons-shield-alt" aria-hidden="true"></span>
+					<strong><?php esc_html_e( 'Privacy & dynamic bypasses always active', 'site-settings-by-avinash' ); ?></strong>
+					<span><?php esc_html_e( 'Cookies, POST requests, wp-admin, wp-json, search, feeds, previews, query strings, password-protected/private posts, and WooCommerce sessions bypass cache.', 'site-settings-by-avinash' ); ?></span>
 				</div>
 			</div>
 		</section>
@@ -1005,7 +1357,7 @@ final class Avinash_Site_Settings {
 						<?php
 						printf(
 							/* translators: %s: Static cache directory path. */
-							esc_html__( 'Cache directory: %s', 'site-settings-by-avinash' ),
+							esc_html__( 'Directory: %s', 'site-settings-by-avinash' ),
 							esc_html( $this->static_site->cache->root() )
 						);
 						?>
@@ -1013,9 +1365,9 @@ final class Avinash_Site_Settings {
 				</div>
 			</div>
 			<div class="avinash-static-actions">
-				<?php $this->render_static_site_action_button( 'static_regenerate', __( 'Regenerate All Pages', 'site-settings-by-avinash' ), 'primary' ); ?>
-				<?php $this->render_static_site_action_button( 'static_clear_cache', __( 'Clear Cache', 'site-settings-by-avinash' ), 'secondary' ); ?>
-				<?php $this->render_static_site_action_button( 'static_rebuild_rewrites', __( 'Rebuild Rewrite Rules', 'site-settings-by-avinash' ), 'secondary' ); ?>
+				<?php $this->render_static_site_action_button( 'static_regenerate', __( 'Regenerate All Pages', 'site-settings-by-avinash' ), 'primary', 'dashicons-update' ); ?>
+				<?php $this->render_static_site_action_button( 'static_clear_cache', __( 'Clear Cache', 'site-settings-by-avinash' ), 'secondary', 'dashicons-trash', __( 'Delete all cached static HTML files?', 'site-settings-by-avinash' ) ); ?>
+				<?php $this->render_static_site_action_button( 'static_rebuild_rewrites', __( 'Rebuild Rewrite Rules', 'site-settings-by-avinash' ), 'secondary', 'dashicons-admin-tools' ); ?>
 			</div>
 		</section>
 
@@ -1028,13 +1380,16 @@ final class Avinash_Site_Settings {
 						echo esc_html(
 							sprintf(
 								/* translators: %d: Number of cached HTML files. */
-								_n( '%d static HTML file found.', '%d static HTML files found.', count( $files ), 'site-settings-by-avinash' ),
+								_n( '%d static HTML file cached.', '%d static HTML files cached.', count( $files ), 'site-settings-by-avinash' ),
 								count( $files )
 							)
 						);
 						?>
 					</p>
 				</div>
+				<?php if ( ! empty( $files ) ) : ?>
+					<input class="avinash-search-input" type="search" data-avinash-table-filter="static-files-table" placeholder="<?php esc_attr_e( 'Filter URLs or files…', 'site-settings-by-avinash' ); ?>">
+				<?php endif; ?>
 			</div>
 
 			<?php if ( empty( $files ) ) : ?>
@@ -1043,7 +1398,7 @@ final class Avinash_Site_Settings {
 				</div>
 			<?php else : ?>
 				<div class="avinash-table-wrap">
-					<table class="avinash-data-table avinash-static-files-table">
+					<table class="avinash-data-table avinash-static-files-table" id="static-files-table">
 						<thead>
 							<tr>
 								<th><?php esc_html_e( 'URL', 'site-settings-by-avinash' ); ?></th>
@@ -1069,13 +1424,18 @@ final class Avinash_Site_Settings {
 		<?php
 	}
 
-	private function render_static_site_action_button( string $action, string $label, string $style ): void {
+	private function render_static_site_action_button( string $action, string $label, string $style, string $icon = '', string $confirm = '' ): void {
 		?>
-		<form method="post">
+		<form method="post"<?php echo '' !== $confirm ? ' data-avinash-confirm="' . esc_attr( $confirm ) . '"' : ''; ?>>
 			<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_NAME ); ?>
 			<input type="hidden" name="avinash_site_settings_action" value="<?php echo esc_attr( $action ); ?>">
 			<input type="hidden" name="avinash_site_settings_tab" value="static">
-			<button class="avinash-button avinash-button--<?php echo esc_attr( 'primary' === $style ? 'primary' : 'secondary' ); ?>" type="submit"><?php echo esc_html( $label ); ?></button>
+			<button class="avinash-button avinash-button--<?php echo esc_attr( 'primary' === $style ? 'primary' : 'secondary' ); ?>" type="submit">
+				<?php if ( '' !== $icon ) : ?>
+					<span class="dashicons <?php echo esc_attr( $icon ); ?>" aria-hidden="true"></span>
+				<?php endif; ?>
+				<?php echo esc_html( $label ); ?>
+			</button>
 		</form>
 		<?php
 	}
@@ -1109,94 +1469,124 @@ final class Avinash_Site_Settings {
 		);
 	}
 
-	private function render_database_tab( int $revision_count, int $comment_count, array $transients, string $db_size, array $tables ): void {
-		$myisam_overhead = 0;
-		$myisam_count    = 0;
-		$innodb_count    = 0;
+	private function render_database_tab( array $metrics, int $comment_count, array $transients, array $tables ): void {
+		$revision_count = $metrics['revision_count'];
+		$db_size        = (string) $metrics['db_size'];
+		$db_optimized   = empty( $metrics['error'] ) && (int) $revision_count <= Avinash_Live_Checklist::REVISION_THRESHOLD;
+		$can_tables     = $this->db->can_manage_shared_tables();
+
+		$total_overhead = 0;
+		$myisam_count   = 0;
+		$innodb_count   = 0;
 
 		foreach ( $tables as $table ) {
-			if ( 'myisam' === strtolower( $table['engine'] ) ) {
-				++$myisam_count;
-				$myisam_overhead += (int) $table['overhead'];
-			}
+			$engine          = strtolower( $table['engine'] );
+			$total_overhead += (int) $table['overhead'];
 
-			if ( 'innodb' === strtolower( $table['engine'] ) ) {
+			if ( 'myisam' === $engine ) {
+				++$myisam_count;
+			} elseif ( 'innodb' === $engine ) {
 				++$innodb_count;
 			}
 		}
 		?>
+		<div class="avinash-kpi-grid">
+			<div class="avinash-kpi-card">
+				<span class="avinash-kpi-card__label"><?php esc_html_e( 'Database Status', 'site-settings-by-avinash' ); ?></span>
+				<strong class="avinash-kpi-card__value <?php echo esc_attr( $db_optimized ? 'is-ok' : 'is-warn' ); ?>">
+					<?php echo esc_html( $db_optimized ? __( 'Optimized', 'site-settings-by-avinash' ) : __( 'Not Optimized', 'site-settings-by-avinash' ) ); ?>
+				</strong>
+			</div>
+			<div class="avinash-kpi-card">
+				<span class="avinash-kpi-card__label"><?php esc_html_e( 'Database Size', 'site-settings-by-avinash' ); ?></span>
+				<strong class="avinash-kpi-card__value"><?php echo esc_html( $db_size ); ?></strong>
+			</div>
+			<div class="avinash-kpi-card">
+				<span class="avinash-kpi-card__label"><?php esc_html_e( 'Post Revisions', 'site-settings-by-avinash' ); ?></span>
+				<strong class="avinash-kpi-card__value <?php echo esc_attr( $db_optimized ? '' : 'is-warn' ); ?>">
+					<?php echo esc_html( null === $revision_count ? __( 'Unavailable', 'site-settings-by-avinash' ) : number_format_i18n( (int) $revision_count ) ); ?>
+				</strong>
+			</div>
+			<div class="avinash-kpi-card">
+				<span class="avinash-kpi-card__label"><?php esc_html_e( 'Total Overhead', 'site-settings-by-avinash' ); ?></span>
+				<strong class="avinash-kpi-card__value"><?php echo esc_html( size_format( $total_overhead, 1 ) ); ?></strong>
+			</div>
+		</div>
+
 		<section class="avinash-panel avinash-db-panel">
-			<div class="avinash-db-summary">
-				<div class="avinash-db-icon"><span class="dashicons dashicons-database"></span></div>
+			<div class="avinash-panel__header">
 				<div>
-					<h2><?php esc_html_e( 'Database Health', 'site-settings-by-avinash' ); ?></h2>
-					<p>
-						<?php esc_html_e( 'Current DB Size:', 'site-settings-by-avinash' ); ?>
-						<strong><?php echo esc_html( $db_size ); ?></strong>
-					</p>
-					<p>
-						<?php esc_html_e( 'MyISAM Overhead:', 'site-settings-by-avinash' ); ?>
-						<strong><?php echo esc_html( size_format( $myisam_overhead, 1 ) ); ?></strong>
-					</p>
+					<h2><?php esc_html_e( 'Cleanup Tasks', 'site-settings-by-avinash' ); ?></h2>
+					<p><?php esc_html_e( 'Removing post revisions automatically optimizes the posts and postmeta tables.', 'site-settings-by-avinash' ); ?></p>
 				</div>
-				<form method="post">
+			</div>
+
+			<div class="avinash-db-task">
+				<div class="avinash-db-task__info">
+					<span class="avinash-task-icon is-blue"><span class="dashicons dashicons-backup"></span></span>
+					<div>
+						<div class="avinash-title-with-badge">
+							<strong><?php esc_html_e( 'Clean Post Revisions', 'site-settings-by-avinash' ); ?></strong>
+							<span class="avinash-status-badge is-ok"><?php esc_html_e( 'Auto-optimizes posts & postmeta', 'site-settings-by-avinash' ); ?></span>
+						</div>
+						<p>
+							<?php
+							echo esc_html(
+								null === $revision_count
+									? __( 'Could not read revision count. You can still run cleanup safely.', 'site-settings-by-avinash' )
+									: sprintf(
+										/* translators: %d: Number of revisions. */
+										_n( '%d old revision found. Deleting revisions runs OPTIMIZE TABLE on posts and postmeta automatically.', '%d old revisions found. Deleting revisions runs OPTIMIZE TABLE on posts and postmeta automatically.', (int) $revision_count, 'site-settings-by-avinash' ),
+										(int) $revision_count
+									)
+							);
+							?>
+						</p>
+					</div>
+				</div>
+				<form method="post" data-avinash-confirm="<?php esc_attr_e( 'Delete all post revisions and automatically optimize the posts and postmeta tables?', 'site-settings-by-avinash' ); ?>">
 					<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_NAME ); ?>
 					<input type="hidden" name="avinash_site_settings_action" value="optimize_revisions">
 					<input type="hidden" name="avinash_site_settings_tab" value="database">
-					<button class="avinash-button avinash-button--primary" type="submit"><?php esc_html_e( 'Remove Revisions', 'site-settings-by-avinash' ); ?></button>
+					<button class="avinash-button avinash-button--primary" type="submit">
+						<span class="dashicons dashicons-trash"></span>
+						<?php esc_html_e( 'Remove & Optimize', 'site-settings-by-avinash' ); ?>
+					</button>
 				</form>
 			</div>
+
 			<div class="avinash-db-task">
-				<label>
-					<input type="checkbox" checked disabled>
-					<span>
-						<strong><?php esc_html_e( 'Clean Post Revisions', 'site-settings-by-avinash' ); ?></strong>
-						<em>
-							<?php
-							echo esc_html(
-								sprintf(
-									/* translators: %d: Number of revisions. */
-									_n( 'Remove old versions of posts and pages (%d found).', 'Remove old versions of posts and pages (%d found).', $revision_count, 'site-settings-by-avinash' ),
-									$revision_count
-								)
-							);
-							?>
-						</em>
-					</span>
-				</label>
-				<strong><?php esc_html_e( 'Recommended', 'site-settings-by-avinash' ); ?></strong>
-			</div>
-			<div class="avinash-db-task">
-				<label>
-					<input type="checkbox" checked disabled>
-					<span>
+				<div class="avinash-db-task__info">
+					<span class="avinash-task-icon is-amber"><span class="dashicons dashicons-admin-comments"></span></span>
+					<div>
 						<strong><?php esc_html_e( 'Remove Unapproved Comments', 'site-settings-by-avinash' ); ?></strong>
-						<em>
+						<p>
 							<?php
 							echo esc_html(
 								sprintf(
 									/* translators: %d: Number of unapproved comments. */
-									_n( '%d unapproved comment found.', '%d unapproved comments found.', $comment_count, 'site-settings-by-avinash' ),
+									_n( '%d unapproved comment waiting moderation.', '%d unapproved comments waiting moderation.', $comment_count, 'site-settings-by-avinash' ),
 									$comment_count
 								)
 							);
 							?>
-						</em>
-					</span>
-				</label>
-				<form method="post">
+						</p>
+					</div>
+				</div>
+				<form method="post" data-avinash-confirm="<?php esc_attr_e( 'Permanently delete all unapproved comments?', 'site-settings-by-avinash' ); ?>">
 					<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_NAME ); ?>
 					<input type="hidden" name="avinash_site_settings_action" value="delete_unapproved_comments">
 					<input type="hidden" name="avinash_site_settings_tab" value="database">
-					<button class="avinash-link-button" type="submit"><?php esc_html_e( 'Remove', 'site-settings-by-avinash' ); ?></button>
+					<button class="avinash-button avinash-button--secondary avinash-button--sm" type="submit"><?php esc_html_e( 'Remove', 'site-settings-by-avinash' ); ?></button>
 				</form>
 			</div>
+
 			<div class="avinash-db-task">
-				<label>
-					<input type="checkbox" checked disabled>
-					<span>
-						<strong><?php esc_html_e( 'Remove Expired Transient Options', 'site-settings-by-avinash' ); ?></strong>
-						<em>
+				<div class="avinash-db-task__info">
+					<span class="avinash-task-icon is-indigo"><span class="dashicons dashicons-clock"></span></span>
+					<div>
+						<strong><?php esc_html_e( 'Remove Expired Transients', 'site-settings-by-avinash' ); ?></strong>
+						<p>
 							<?php
 							echo esc_html(
 								sprintf(
@@ -1207,14 +1597,14 @@ final class Avinash_Site_Settings {
 								)
 							);
 							?>
-						</em>
-					</span>
-				</label>
+						</p>
+					</div>
+				</div>
 				<form method="post">
 					<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_NAME ); ?>
 					<input type="hidden" name="avinash_site_settings_action" value="delete_expired_transients">
 					<input type="hidden" name="avinash_site_settings_tab" value="database">
-					<button class="avinash-link-button" type="submit"><?php esc_html_e( 'Remove', 'site-settings-by-avinash' ); ?></button>
+					<button class="avinash-button avinash-button--secondary avinash-button--sm" type="submit"><?php esc_html_e( 'Remove', 'site-settings-by-avinash' ); ?></button>
 				</form>
 			</div>
 		</section>
@@ -1227,8 +1617,9 @@ final class Avinash_Site_Settings {
 						<?php
 						echo esc_html(
 							sprintf(
-								/* translators: 1: MyISAM table count, 2: InnoDB table count. */
-								__( '%1$d MyISAM table(s), %2$d InnoDB table(s).', 'site-settings-by-avinash' ),
+								/* translators: 1: Total table count, 2: MyISAM count, 3: InnoDB count. */
+								__( '%1$d table(s) total · %2$d MyISAM · %3$d InnoDB.', 'site-settings-by-avinash' ),
+								count( $tables ),
 								$myisam_count,
 								$innodb_count
 							)
@@ -1236,15 +1627,26 @@ final class Avinash_Site_Settings {
 						?>
 					</p>
 				</div>
+				<?php if ( ! empty( $tables ) && $can_tables ) : ?>
+					<div class="avinash-panel__header-actions">
+						<input class="avinash-search-input" type="search" data-avinash-table-filter="db-tables-list" placeholder="<?php esc_attr_e( 'Filter tables…', 'site-settings-by-avinash' ); ?>">
+						<form method="post" data-avinash-confirm="<?php esc_attr_e( 'Optimize all database tables? Large tables may take a moment.', 'site-settings-by-avinash' ); ?>">
+							<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_NAME ); ?>
+							<input type="hidden" name="avinash_site_settings_action" value="optimize_all_tables">
+							<input type="hidden" name="avinash_site_settings_tab" value="database">
+							<button class="avinash-button avinash-button--secondary avinash-button--sm" type="submit"><?php esc_html_e( 'Optimize All', 'site-settings-by-avinash' ); ?></button>
+						</form>
+					</div>
+				<?php endif; ?>
 			</div>
 
 			<?php if ( empty( $tables ) ) : ?>
 				<div class="avinash-empty-state">
-					<?php esc_html_e( 'No database table details are available from this database user.', 'site-settings-by-avinash' ); ?>
+					<?php echo esc_html( $can_tables ? __( 'No database table details are available from this database user.', 'site-settings-by-avinash' ) : __( 'Only network administrators can inspect or optimize shared database tables.', 'site-settings-by-avinash' ) ); ?>
 				</div>
 			<?php else : ?>
 				<div class="avinash-table-wrap">
-					<table class="avinash-data-table">
+					<table class="avinash-data-table" id="db-tables-list">
 						<thead>
 							<tr>
 								<th><?php esc_html_e( 'Table', 'site-settings-by-avinash' ); ?></th>
@@ -1266,7 +1668,7 @@ final class Avinash_Site_Settings {
 									<td><?php echo esc_html( size_format( (int) $table['data_length'], 1 ) ); ?></td>
 									<td><?php echo esc_html( size_format( (int) $table['index_length'], 1 ) ); ?></td>
 									<td><strong><?php echo esc_html( size_format( (int) $table['size'], 1 ) ); ?></strong></td>
-									<td><?php echo esc_html( size_format( (int) $table['overhead'], 1 ) ); ?></td>
+									<td class="<?php echo esc_attr( (int) $table['overhead'] > 0 ? 'avinash-text-warn' : '' ); ?>"><?php echo esc_html( size_format( (int) $table['overhead'], 1 ) ); ?></td>
 									<td>
 										<form method="post">
 											<?php wp_nonce_field( self::NONCE_ACTION, self::NONCE_NAME ); ?>
@@ -1293,7 +1695,7 @@ final class Avinash_Site_Settings {
 			$options = array();
 		}
 
-		$options = wp_parse_args( $options, $this->get_defaults() );
+		$options                     = wp_parse_args( $options, $this->get_defaults() );
 		$options['custom_functions'] = is_array( $options['custom_functions'] ) ? $options['custom_functions'] : array();
 
 		return $options;
@@ -1306,24 +1708,13 @@ final class Avinash_Site_Settings {
 			return $cached;
 		}
 
-		$candidates = array_filter(
-			array(
-				$this->get_latest_github_release(),
-				$this->get_latest_github_tag(),
-				$this->get_github_branch_update(),
-			)
-		);
-
-		$update = array();
-
-		foreach ( $candidates as $candidate ) {
-			if ( empty( $candidate['version'] ) ) {
-				continue;
-			}
-
-			if ( empty( $update ) || version_compare( $candidate['version'], $update['version'], '>' ) ) {
-				$update = $candidate;
-			}
+		// Short-circuit: prefer latest GitHub release, then tag, then branch file.
+		$update = $this->get_latest_github_release();
+		if ( empty( $update['version'] ) ) {
+			$update = $this->get_latest_github_tag();
+		}
+		if ( empty( $update['version'] ) ) {
+			$update = $this->get_github_branch_update();
 		}
 
 		$update = wp_parse_args(
@@ -1532,11 +1923,15 @@ final class Avinash_Site_Settings {
 	}
 
 	private function get_defaults(): array {
+		if ( null !== $this->defaults_cache ) {
+			return $this->defaults_cache;
+		}
+
 		$domain = wp_parse_url( home_url(), PHP_URL_HOST );
 		$domain = $domain ? preg_replace( '/^www\./i', '', $domain ) : 'domainname.tld';
 		$email  = 'noreply@' . $domain;
 
-		return array(
+		$this->defaults_cache = array(
 			'smtp_enabled'     => true,
 			'smtp_host'        => 'mail.' . $domain,
 			'smtp_port'        => 587,
@@ -1551,6 +1946,8 @@ final class Avinash_Site_Settings {
 			'footer_scripts'   => '',
 			'custom_functions' => array(),
 		);
+
+		return $this->defaults_cache;
 	}
 
 	private function sanitize_custom_functions( $snippets ): array {
@@ -1582,120 +1979,6 @@ final class Avinash_Site_Settings {
 		return $normalized;
 	}
 
-	private function get_revision_count(): int {
-		global $wpdb;
-
-		return (int) $wpdb->get_var( "SELECT COUNT(ID) FROM {$wpdb->posts} WHERE post_type = 'revision'" );
-	}
-
-	private function get_unapproved_comment_count(): int {
-		global $wpdb;
-
-		return (int) $wpdb->get_var( "SELECT COUNT(comment_ID) FROM {$wpdb->comments} WHERE comment_approved = '0'" );
-	}
-
-	private function get_transient_counts(): array {
-		global $wpdb;
-
-		$total = (int) $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT COUNT(option_id) FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
-				$wpdb->esc_like( '_transient_timeout_' ) . '%',
-				$wpdb->esc_like( '_site_transient_timeout_' ) . '%'
-			)
-		);
-
-		return array(
-			'expired' => count( $this->get_expired_transient_timeout_names() ),
-			'total'   => $total,
-		);
-	}
-
-	private function get_expired_transient_timeout_names(): array {
-		global $wpdb;
-
-		$now = time();
-		$names = $wpdb->get_col(
-			$wpdb->prepare(
-				"SELECT option_name FROM {$wpdb->options}
-				WHERE (option_name LIKE %s OR option_name LIKE %s)
-				AND option_value < %d",
-				$wpdb->esc_like( '_transient_timeout_' ) . '%',
-				$wpdb->esc_like( '_site_transient_timeout_' ) . '%',
-				$now
-			)
-		);
-
-		return is_array( $names ) ? $names : array();
-	}
-
-	private function get_database_size(): string {
-		if ( is_multisite() && ! current_user_can( 'manage_network_options' ) ) {
-			return __( 'Network administrator access required', 'site-settings-by-avinash' );
-		}
-		global $wpdb;
-
-		$bytes = (float) $wpdb->get_var( 'SELECT SUM(data_length + index_length) FROM information_schema.TABLES WHERE table_schema = DATABASE()' );
-
-		if ( $bytes <= 0 ) {
-			return __( 'Unavailable', 'site-settings-by-avinash' );
-		}
-
-		return size_format( $bytes, 1 );
-	}
-
-	private function get_database_tables(): array {
-		if ( is_multisite() && ! current_user_can( 'manage_network_options' ) ) {
-			return array();
-		}
-		global $wpdb;
-
-		$rows = $wpdb->get_results(
-			'SELECT table_name, engine, table_rows, data_length, index_length, data_free
-			FROM information_schema.TABLES
-			WHERE table_schema = DATABASE()
-			ORDER BY table_name ASC',
-			ARRAY_A
-		);
-
-		if ( ! is_array( $rows ) ) {
-			return array();
-		}
-
-		$tables = array();
-
-		foreach ( $rows as $row ) {
-			$data_length  = max( 0, (int) ( $row['data_length'] ?? 0 ) );
-			$index_length = max( 0, (int) ( $row['index_length'] ?? 0 ) );
-			$overhead     = max( 0, (int) ( $row['data_free'] ?? 0 ) );
-
-			$tables[] = array(
-				'name'         => (string) ( $row['table_name'] ?? '' ),
-				'engine'       => (string) ( $row['engine'] ?? __( 'Unknown', 'site-settings-by-avinash' ) ),
-				'rows'         => max( 0, (int) ( $row['table_rows'] ?? 0 ) ),
-				'data_length'  => $data_length,
-				'index_length' => $index_length,
-				'size'         => $data_length + $index_length,
-				'overhead'     => $overhead,
-			);
-		}
-
-		return $tables;
-	}
-
-	private function database_table_exists( string $table_name ): bool {
-		global $wpdb;
-
-		$found = $wpdb->get_var(
-			$wpdb->prepare(
-				'SELECT table_name FROM information_schema.TABLES WHERE table_schema = DATABASE() AND table_name = %s LIMIT 1',
-				$table_name
-			)
-		);
-
-		return $found === $table_name;
-	}
-
 	private function set_notice( string $message, string $type ): void {
 		set_transient(
 			self::NOTICE_TRANSIENT,
@@ -1707,8 +1990,21 @@ final class Avinash_Site_Settings {
 		);
 	}
 
+	private function set_test_email_notice( string $message, string $type, string $recipient = '' ): void {
+		set_transient(
+			self::TEST_EMAIL_NOTICE_TRANSIENT,
+			array(
+				'message'   => $message,
+				'type'      => 'error' === $type ? 'error' : 'success',
+				'recipient' => $recipient,
+				'timestamp' => time(),
+			),
+			5 * MINUTE_IN_SECONDS
+		);
+	}
+
 	private function normalize_tab( string $tab ): string {
-		return in_array( $tab, array( 'smtp', 'scripts', 'functions', 'static', 'database' ), true ) ? $tab : 'smtp';
+		return in_array( $tab, array( 'overview', 'smtp', 'scripts', 'functions', 'static', 'database' ), true ) ? $tab : 'overview';
 	}
 
 	private function normalize_encryption( string $encryption ): string {
