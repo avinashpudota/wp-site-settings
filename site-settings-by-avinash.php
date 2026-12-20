@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Site Settings
  * Description: All-in-one lightweight WordPress utility for SMTP, header/footer scripts, custom PHP snippets, static HTML caching, database optimization, and launch readiness.
- * Version: 2.0.1
+ * Version: 2.2.0
  * Author: Avinash
  * Update URI: https://github.com/avinashpudota/wp-site-settings
  * Requires at least: 6.0
@@ -22,7 +22,7 @@ require_once __DIR__ . '/includes/class-avinash-db-optimizer.php';
 require_once __DIR__ . '/includes/class-avinash-live-checklist.php';
 
 final class Avinash_Site_Settings {
-	private const VERSION                     = '2.0.0';
+	private const VERSION                     = '2.2.0';
 	private const OPTION_NAME                 = 'avinash_site_settings_options';
 	private const NOTICE_TRANSIENT            = 'avinash_site_settings_notice';
 	private const TEST_EMAIL_NOTICE_TRANSIENT = 'avinash_site_settings_test_email_notice';
@@ -1370,8 +1370,8 @@ final class Avinash_Site_Settings {
 
 				<div class="avinash-locked-row">
 					<span class="dashicons dashicons-shield-alt" aria-hidden="true"></span>
-					<strong><?php esc_html_e( 'Privacy & dynamic bypasses always active', 'site-settings-by-avinash' ); ?></strong>
-					<span><?php esc_html_e( 'Logged-in users, password/comment/WooCommerce/PHP session cookies, unknown cookies, POST requests, wp-admin, wp-json, search, feeds, previews, query strings, and protected/private posts always bypass cache. Elementor CSS regenerations auto-clear the cache.', 'site-settings-by-avinash' ); ?></span>
+					<strong><?php esc_html_e( 'Smart LiteSpeed rules & privacy bypasses active', 'site-settings-by-avinash' ); ?></strong>
+					<span><?php esc_html_e( 'Logged-in users, sensitive/unknown cookies, POST requests, wp-admin, wp-json, non-tracking query strings, and protected/private posts bypass cache. Marketing params (utm_*, fbclid, gclid, etc.) still hit cache, real static assets skip rewrite checks, and Elementor CSS regenerations auto-clear cached HTML.', 'site-settings-by-avinash' ); ?></span>
 				</div>
 			</div>
 		</section>

@@ -11,12 +11,17 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class Avinash_Static_Site_Cache {
 	private $root = '';
+	private $normalized_root = '';
 	private $base_url = '';
+	private $home_path = '';
 
 	public function __construct() {
-		$uploads        = wp_upload_dir();
-		$this->root     = trailingslashit( $uploads['basedir'] ) . 'pssc-cache';
-		$this->base_url = trailingslashit( $uploads['baseurl'] ) . 'pssc-cache';
+		$uploads               = wp_upload_dir();
+		$this->root            = trailingslashit( $uploads['basedir'] ) . 'pssc-cache';
+		$this->normalized_root = function_exists( 'wp_normalize_path' ) ? wp_normalize_path( $this->root ) : str_replace( '\\', '/', $this->root );
+		$this->base_url        = trailingslashit( $uploads['baseurl'] ) . 'pssc-cache';
+		$home_path             = wp_parse_url( home_url( '/' ), PHP_URL_PATH );
+		$this->home_path       = $home_path ? rtrim( (string) $home_path, '/' ) : '';
 	}
 
 	public function root(): string {
@@ -60,7 +65,7 @@ class Avinash_Static_Site_Cache {
 			return new WP_Error( 'avinash_static_write_failed', __( 'Could not write the cache file.', 'site-settings-by-avinash' ) );
 		}
 
-		$this->remember_file( $url, $file );
+		clearstatcache( true, $file );
 
 		return $file;
 	}
@@ -69,42 +74,32 @@ class Avinash_Static_Site_Cache {
 		$file = $this->path_for_url( $url );
 		if ( file_exists( $file ) ) {
 			@unlink( $file );
-		}
-
-		$index = $this->get_index();
-		$key   = sha1( $this->normalize_url( $url ) );
-		if ( isset( $index[ $key ] ) ) {
-			unset( $index[ $key ] );
-			update_option( Avinash_Static_Site_Module::CACHE_INDEX_OPTION, $index, false );
+			clearstatcache( true, $file );
 		}
 	}
 
 	public function clear(): void {
 		$this->ensure_cache_dir();
+		$this->remove_files_except( array() );
+	}
 
-		if ( is_dir( $this->root ) ) {
-			$iterator = new RecursiveIteratorIterator(
-				new RecursiveDirectoryIterator( $this->root, FilesystemIterator::SKIP_DOTS ),
-				RecursiveIteratorIterator::CHILD_FIRST
-			);
-
-			foreach ( $iterator as $item ) {
-				if ( 'index.php' === $item->getFilename() ) {
-					continue;
-				}
-
-				if ( $item->isDir() ) {
-					@rmdir( $item->getPathname() );
-				} else {
-					@unlink( $item->getPathname() );
-				}
-			}
+	/**
+	 * Deletes cached HTML files not in $keep_files and removes empty subdirectories.
+	 *
+	 * @param string[] $keep_files Absolute paths to retain.
+	 * @return int Number of deleted cache files.
+	 */
+	public function prune_except( array $keep_files ): int {
+		if ( ! is_dir( $this->root ) ) {
+			return 0;
 		}
 
-		$index = $this->get_index();
-		if ( ! empty( $index ) ) {
-			update_option( Avinash_Static_Site_Module::CACHE_INDEX_OPTION, array(), false );
+		$keep = array();
+		foreach ( $keep_files as $path ) {
+			$keep[ $this->normalize_path( (string) $path ) ] = true;
 		}
+
+		return $this->remove_files_except( $keep );
 	}
 
 	/**
@@ -134,18 +129,11 @@ class Avinash_Static_Site_Cache {
 	}
 
 	public function list_files(): array {
-		$this->ensure_cache_dir();
-
-		$known   = $this->get_index();
-		$by_path = array();
-
-		foreach ( $known as $entry ) {
-			if ( ! empty( $entry['path'] ) ) {
-				$by_path[ wp_normalize_path( $entry['path'] ) ] = $entry;
-			}
+		if ( ! is_dir( $this->root ) ) {
+			return array();
 		}
 
-		$files = array();
+		$files    = array();
 		$iterator = new RecursiveIteratorIterator(
 			new RecursiveDirectoryIterator( $this->root, FilesystemIterator::SKIP_DOTS )
 		);
@@ -155,16 +143,13 @@ class Avinash_Static_Site_Cache {
 				continue;
 			}
 
-			$path       = $item->getPathname();
-			$normalized = wp_normalize_path( $path );
-			$entry      = isset( $by_path[ $normalized ] ) ? $by_path[ $normalized ] : array();
-
+			$path    = $item->getPathname();
 			$files[] = array(
-				'url'          => ! empty( $entry['url'] ) ? $entry['url'] : $this->url_for_file( $path ),
+				'url'          => $this->url_for_file( $path ),
 				'path'         => $path,
 				'relative'     => $this->relative_path( $path ),
-				'generated_at' => filemtime( $path ),
-				'size'         => filesize( $path ),
+				'generated_at' => $item->getMTime(),
+				'size'         => $item->getSize(),
 			);
 		}
 
@@ -179,14 +164,12 @@ class Avinash_Static_Site_Cache {
 	}
 
 	public function path_for_url( string $url ): string {
-		$path      = wp_parse_url( $url, PHP_URL_PATH );
-		$path      = $path ? $path : '/';
-		$home_path = wp_parse_url( home_url( '/' ), PHP_URL_PATH );
-		$home_path = $home_path ? rtrim( $home_path, '/' ) : '';
+		$path = wp_parse_url( $url, PHP_URL_PATH );
+		$path = $path ? (string) $path : '/';
 
-		if ( $home_path && 0 === strpos( $path, $home_path . '/' ) ) {
-			$path = substr( $path, strlen( $home_path ) );
-		} elseif ( $home_path && $path === $home_path ) {
+		if ( $this->home_path && 0 === strpos( $path, $this->home_path . '/' ) ) {
+			$path = substr( $path, strlen( $this->home_path ) );
+		} elseif ( $this->home_path && $path === $this->home_path ) {
 			$path = '/';
 		}
 
@@ -209,41 +192,44 @@ class Avinash_Static_Site_Cache {
 		return trailingslashit( $this->root ) . implode( '/', $segments ) . '/index.html';
 	}
 
-	private function remember_file( string $url, string $file ): void {
-		$index = $this->get_index();
-		$key   = sha1( $this->normalize_url( $url ) );
-
-		$index[ $key ] = array(
-			'url'          => $this->normalize_url( $url ),
-			'path'         => $file,
-			'generated_at' => time(),
-			'size'         => file_exists( $file ) ? filesize( $file ) : 0,
-		);
-
-		update_option( Avinash_Static_Site_Module::CACHE_INDEX_OPTION, $index, false );
-	}
-
-	private function get_index(): array {
-		$index = get_option( Avinash_Static_Site_Module::CACHE_INDEX_OPTION, null );
-
-		if ( null === $index ) {
-			$legacy = get_option( Avinash_Static_Site_Module::LEGACY_CACHE_INDEX_OPTION, array() );
-			$index  = is_array( $legacy ) ? $legacy : array();
-			update_option( Avinash_Static_Site_Module::CACHE_INDEX_OPTION, $index, false );
+	/**
+	 * @param array<string,bool> $keep Map of normalized absolute file paths to retain.
+	 */
+	private function remove_files_except( array $keep ): int {
+		if ( ! is_dir( $this->root ) ) {
+			return 0;
 		}
 
-		return is_array( $index ) ? $index : array();
+		$deleted  = 0;
+		$iterator = new RecursiveIteratorIterator(
+			new RecursiveDirectoryIterator( $this->root, FilesystemIterator::SKIP_DOTS ),
+			RecursiveIteratorIterator::CHILD_FIRST
+		);
+
+		foreach ( $iterator as $item ) {
+			if ( 'index.php' === $item->getFilename() ) {
+				continue;
+			}
+
+			$pathname = $item->getPathname();
+			if ( $item->isDir() ) {
+				@rmdir( $pathname );
+			} elseif ( ! isset( $keep[ $this->normalize_path( $pathname ) ] ) ) {
+				if ( @unlink( $pathname ) ) {
+					++$deleted;
+				}
+			}
+		}
+
+		return $deleted;
 	}
 
-	private function normalize_url( string $url ): string {
-		$parts = wp_parse_url( $url );
-		$path  = empty( $parts['path'] ) ? '/' : $parts['path'];
-
-		return home_url( $path );
+	private function normalize_path( string $path ): string {
+		return function_exists( 'wp_normalize_path' ) ? wp_normalize_path( $path ) : str_replace( '\\', '/', $path );
 	}
 
 	private function relative_path( string $path ): string {
-		return ltrim( str_replace( wp_normalize_path( $this->root ), '', wp_normalize_path( $path ) ), '/' );
+		return ltrim( str_replace( $this->normalized_root, '', $this->normalize_path( $path ) ), '/' );
 	}
 
 	private function url_for_file( string $file ): string {

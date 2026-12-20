@@ -86,12 +86,33 @@ class Avinash_Static_Site_Rewrites {
 	}
 
 	/**
-	 * Builds a backtracking-safe PCRE pattern (no literal spaces) matching an HTTP_COOKIE header
-	 * where every cookie is present in the safe allowlist.
+	 * Marketing and attribution query parameters safe to ignore when serving cached HTML.
 	 *
-	 * @param string[] $patterns Exact names and prefix patterns (ending with "*").
+	 * @return string[]
 	 */
-	public static function build_cookie_allowlist_regex( array $patterns ): string {
+	public static function ignored_query_params(): array {
+		return array(
+			'utm_*',
+			'fbclid',
+			'gclid',
+			'gclsrc',
+			'dclid',
+			'msclkid',
+			'mc_cid',
+			'mc_eid',
+			'yclid',
+			'_gl',
+			'ref',
+		);
+	}
+
+	/**
+	 * Splits exact names and trailing-"*" prefix patterns into deduplicated lists.
+	 *
+	 * @param string[] $patterns Raw pattern list.
+	 * @return array{exact:string[],prefixes:string[]}
+	 */
+	public static function parse_patterns( array $patterns ): array {
 		$exact    = array();
 		$prefixes = array();
 
@@ -103,29 +124,51 @@ class Avinash_Static_Site_Rewrites {
 			if ( '*' === substr( $pattern, -1 ) ) {
 				$prefix = substr( $pattern, 0, -1 );
 				if ( '' !== $prefix ) {
-					$prefixes[] = preg_quote( $prefix, '/' );
+					$prefixes[] = $prefix;
 				}
 			} else {
-				$exact[] = preg_quote( $pattern, '/' );
+				$exact[] = $pattern;
 			}
 		}
 
-		$exact    = array_values( array_unique( $exact ) );
-		$prefixes = array_values( array_unique( $prefixes ) );
+		return array(
+			'exact'    => array_values( array_unique( $exact ) ),
+			'prefixes' => array_values( array_unique( $prefixes ) ),
+		);
+	}
 
-		if ( empty( $exact ) && empty( $prefixes ) ) {
+	/**
+	 * Builds a backtracking-safe PCRE pattern (no literal spaces) matching an HTTP_COOKIE header
+	 * where every cookie is present in the safe allowlist.
+	 *
+	 * @param string[] $patterns Exact names and prefix patterns (ending with "*").
+	 */
+	public static function build_cookie_allowlist_regex( array $patterns ): string {
+		$parsed   = self::parse_patterns( $patterns );
+		$branches = self::pattern_name_branches( $parsed, '[^;=]*' );
+
+		if ( empty( $branches ) ) {
 			return '^$';
 		}
 
-		$name_branches = array();
-		if ( ! empty( $exact ) ) {
-			$name_branches[] = '(?:' . implode( '|', $exact ) . ')=';
-		}
-		if ( ! empty( $prefixes ) ) {
-			$name_branches[] = '(?:' . implode( '|', $prefixes ) . ')[^;=]*=';
+		return '^\s*(?:(?:' . implode( '|', $branches ) . ')[^;]*(?:;\s*|$))*$';
+	}
+
+	/**
+	 * Builds a backtracking-safe PCRE pattern (no literal spaces) matching an empty query string
+	 * or one containing only safe marketing/attribution parameters.
+	 *
+	 * @param string[]|null $patterns Optional override list; defaults to ignored_query_params().
+	 */
+	public static function build_query_allowlist_regex( ?array $patterns = null ): string {
+		$parsed   = self::parse_patterns( null !== $patterns ? $patterns : self::ignored_query_params() );
+		$branches = self::pattern_name_branches( $parsed, '[^&=]*' );
+
+		if ( empty( $branches ) ) {
+			return '^$';
 		}
 
-		return '^\s*(?:(?:' . implode( '|', $name_branches ) . ')[^;]*(?:;\s*|$))*$';
+		return '^(?:(?:' . implode( '|', $branches ) . ')[^&]*(?:&|$))*$';
 	}
 
 	/**
@@ -140,6 +183,25 @@ class Avinash_Static_Site_Rewrites {
 		);
 
 		return '(^|;\s*)(' . implode( '|', $escaped ) . ')';
+	}
+
+	/**
+	 * Helper to compile exact and prefix name patterns ending in "=".
+	 *
+	 * @param array{exact:string[],prefixes:string[]} $parsed     Parsed pattern groups.
+	 * @param string                                  $prefix_chr Character class matching prefix suffixes.
+	 * @return string[]
+	 */
+	private static function pattern_name_branches( array $parsed, string $prefix_chr ): array {
+		$branches = array();
+		if ( ! empty( $parsed['exact'] ) ) {
+			$branches[] = '(?:' . implode( '|', array_map( static function ( string $item ): string { return preg_quote( $item, '/' ); }, $parsed['exact'] ) ) . ')=';
+		}
+		if ( ! empty( $parsed['prefixes'] ) ) {
+			$branches[] = '(?:' . implode( '|', array_map( static function ( string $item ): string { return preg_quote( $item, '/' ); }, $parsed['prefixes'] ) ) . ')' . $prefix_chr . '=';
+		}
+
+		return $branches;
 	}
 
 	public function install( ?array $settings = null ) {
@@ -195,13 +257,16 @@ class Avinash_Static_Site_Rewrites {
 	}
 
 	/**
-	 * Generates Apache/LiteSpeed rewrite rules for serving static HTML directly.
+	 * Generates optimized single-pass Apache/LiteSpeed rewrite rules for serving static HTML directly.
 	 *
 	 * @param array|null $settings Optional static site settings override.
 	 * @return string[]
 	 */
 	public function rules( ?array $settings = null ): array {
 		$cache_path = $this->cache_url_path();
+		$home_parts = wp_parse_url( home_url( '/' ) );
+		$home_path  = is_array( $home_parts ) && ! empty( $home_parts['path'] ) ? rtrim( (string) $home_parts['path'], '/' ) : '';
+		$host_match = $this->expected_host_pattern( is_array( $home_parts ) ? $home_parts : array() );
 
 		if ( null === $settings ) {
 			$stored   = get_option( Avinash_Static_Site_Module::SETTINGS_OPTION, array() );
@@ -209,59 +274,79 @@ class Avinash_Static_Site_Rewrites {
 		}
 
 		$cookie_mode = isset( $settings['cookie_mode'] ) && 'strict' === $settings['cookie_mode'] ? 'strict' : 'allow_safe';
-		$cookie_conds = array();
+		$query_regex = self::build_query_allowlist_regex();
+		$uri_prefix  = '' !== $home_path ? preg_quote( $home_path ) : '';
+		$cache_regex = preg_quote( $cache_path );
+
+		$rules = array(
+			'<IfModule mod_rewrite.c>',
+			'RewriteEngine On',
+			'RewriteCond %{THE_REQUEST} \s+' . $cache_regex . '(?:/|\s|\?) [NC]',
+			'RewriteRule ^ - [E=PSSC_DIRECT:1]',
+			'RewriteCond %{REQUEST_METHOD} !^(GET|HEAD)$ [NC,OR]',
+		);
+
+		if ( '' !== $host_match ) {
+			$rules[] = 'RewriteCond %{HTTP_HOST} !^' . $host_match . '$ [NC,OR]';
+		}
+
+		$rules[] = 'RewriteCond %{REQUEST_FILENAME} -f [OR]';
+		$rules[] = 'RewriteCond %{REQUEST_URI} ^(?:(?:' . $uri_prefix . ')/(?:wp-admin/|wp-json(?:/|$))|' . $cache_regex . '(?:/|$)) [NC,OR]';
+		$rules[] = 'RewriteCond %{REQUEST_URI} \.(?:css|js|mjs|jpe?g|png|gif|webp|avif|svg|ico|woff2?|ttf|eot|map|json|xml|txt|pdf)$ [NC,OR]';
+		$rules[] = 'RewriteCond %{QUERY_STRING} !' . $query_regex . ' [NC,OR]';
 
 		if ( 'strict' === $cookie_mode ) {
-			$cookie_conds[] = 'RewriteCond %{HTTP_COOKIE} ^$';
+			$rules[] = 'RewriteCond %{HTTP_COOKIE} !^$';
 		} else {
 			$extra          = isset( $settings['ignored_cookies'] ) && is_array( $settings['ignored_cookies'] ) ? $settings['ignored_cookies'] : array();
 			$patterns       = array_merge( self::default_ignored_cookies(), $extra );
 			$allow_regex    = self::build_cookie_allowlist_regex( $patterns );
 			$sensitive_deny = self::build_sensitive_cookie_regex();
 
-			$cookie_conds[] = 'RewriteCond %{HTTP_COOKIE} !' . $sensitive_deny . ' [NC]';
-			$cookie_conds[] = 'RewriteCond %{HTTP_COOKIE} ' . $allow_regex;
+			$rules[] = 'RewriteCond %{HTTP_COOKIE} ' . $sensitive_deny . ' [NC,OR]';
+			$rules[] = 'RewriteCond %{HTTP_COOKIE} !' . $allow_regex;
 		}
 
-		$common_prefix = array_merge(
-			array(
-				'RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$ [NC]',
-				'RewriteCond %{QUERY_STRING} ^$',
-			),
-			$cookie_conds,
-			array(
-				'RewriteCond %{REQUEST_URI} !^/wp-admin/ [NC]',
-				'RewriteCond %{REQUEST_URI} !^/wp-json/? [NC]',
-			)
-		);
-
-		$rules = array(
-			'<IfModule mod_rewrite.c>',
-			'RewriteEngine On',
-		);
-
-		$rules = array_merge(
-			$rules,
-			$common_prefix,
-			array(
-				'RewriteCond %{DOCUMENT_ROOT}' . $cache_path . '/index.html -f',
-				'RewriteRule ^$ ' . $cache_path . '/index.html [E=PSSC_HIT:1,L]',
-			),
-			$common_prefix,
-			array(
-				'RewriteCond %{DOCUMENT_ROOT}' . $cache_path . '/$1/index.html -f',
-				'RewriteRule ^(.+?)/?$ ' . $cache_path . '/$1/index.html [E=PSSC_HIT:1,L]',
-			),
-			array(
-				'</IfModule>',
-				'<IfModule mod_headers.c>',
-				'Header set X-Avinash-Static-Cache "STATIC-HIT" env=PSSC_HIT',
-				'Header set X-Avinash-Static-Cache "STATIC-HIT" env=REDIRECT_PSSC_HIT',
-				'</IfModule>',
-			)
-		);
+		// Skip the two cache-serving rules whenever any guard above triggers.
+		$rules[] = 'RewriteRule ^ - [S=2]';
+		$rules[] = 'RewriteCond %{DOCUMENT_ROOT}' . $cache_path . '/index.html -f';
+		$rules[] = 'RewriteRule ^$ ' . $cache_path . '/index.html [E=PSSC_HIT:1,L]';
+		$rules[] = 'RewriteCond %{DOCUMENT_ROOT}' . $cache_path . '/$1/index.html -f';
+		$rules[] = 'RewriteRule ^(.+?)/?$ ' . $cache_path . '/$1/index.html [E=PSSC_HIT:1,L]';
+		$rules[] = '</IfModule>';
+		$rules[] = '<IfModule mod_headers.c>';
+		$rules[] = 'Header set X-Avinash-Static-Cache "STATIC-HIT" env=PSSC_HIT';
+		$rules[] = 'Header set X-Avinash-Static-Cache "STATIC-HIT" env=REDIRECT_PSSC_HIT';
+		$rules[] = 'Header set Cache-Control "public, max-age=0, must-revalidate" env=PSSC_HIT';
+		$rules[] = 'Header set Cache-Control "public, max-age=0, must-revalidate" env=REDIRECT_PSSC_HIT';
+		$rules[] = 'Header merge Vary "Accept-Encoding" env=PSSC_HIT';
+		$rules[] = 'Header merge Vary "Accept-Encoding" env=REDIRECT_PSSC_HIT';
+		$rules[] = 'Header set X-Robots-Tag "noindex, nofollow" env=PSSC_DIRECT';
+		$rules[] = 'Header set X-Robots-Tag "noindex, nofollow" env=REDIRECT_PSSC_DIRECT';
+		$rules[] = '</IfModule>';
 
 		return $rules;
+	}
+
+	/**
+	 * Builds the escaped HTTP_HOST match pattern from home_url() components.
+	 *
+	 * @param array $home_parts Result of wp_parse_url( home_url( '/' ) ).
+	 */
+	private function expected_host_pattern( array $home_parts ): string {
+		if ( empty( $home_parts['host'] ) ) {
+			return '';
+		}
+
+		$host   = strtolower( (string) $home_parts['host'] );
+		$scheme = isset( $home_parts['scheme'] ) ? strtolower( (string) $home_parts['scheme'] ) : '';
+		$port   = isset( $home_parts['port'] ) ? (int) $home_parts['port'] : 0;
+
+		if ( $port > 0 && ! ( ( 'http' === $scheme && 80 === $port ) || ( 'https' === $scheme && 443 === $port ) ) ) {
+			$host .= ':' . $port;
+		}
+
+		return preg_quote( $host, '/' );
 	}
 
 	private function htaccess_file(): string {
